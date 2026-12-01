@@ -1,0 +1,130 @@
+# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
+"""HDT-SMP safety check for converted outfits.
+
+An SMP physics XML is read top to bottom. A bone that a <per-vertex-shape>/<per-triangle-shape> is skinned to
+but that the XML never declared is created on the spot "with the current default setting". Outfit XMLs raise
+the default mass before their cloth bones, so an undeclared bone becomes a free rigid body and falls to the
+floor - dragging the real skeleton bone with it (head on the ground, legs melting into pillars).
+The converter must therefore never add bones to shapes of a nif that carries an SMP XML.
+
+  python smp_check.py [--filter TEXT]     scan the "UBE Male Auto" projects, list bones that would fall
+"""
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+MARK = b"HDT Skinned Mesh Physics Object"
+SHAPES = ("per-vertex-shape", "per-triangle-shape")
+CONSTRAINTS = ("generic-constraint", "stiffspring-constraint", "conetwist-constraint")
+
+
+def xml_rel(nif_path):
+    """meshes-relative path of the SMP XML a nif points at, or None."""
+    with open(nif_path, "rb") as f:
+        b = f.read()
+    i = b.find(MARK)
+    if i < 0:
+        return None
+    m = re.search(rb"[\x20-\x7e]{3,260}\.xml", b, re.I)
+    if not m:
+        return None
+    rel = m.group(0).decode("cp1252").replace("/", "\\").lstrip("\\")
+    return rel[7:] if rel.lower().startswith("meshes\\") else rel
+
+
+def has_smp(nif_path):
+    with open(nif_path, "rb") as f:
+        return MARK in f.read()
+
+
+def falling(xml_text, shape_bones):
+    """[(shape, bone)] for bones that the XML would auto-create with mass and that no constraint holds."""
+    try:
+        root = ET.fromstring(re.sub(r"<\?xml[^>]*\?>", "", xml_text, count=1).strip())
+    except ET.ParseError:
+        return None
+    default, templates = 0.0, {}
+    mass, auto, held = {}, [], set()
+
+    def own_mass(el, base):
+        m = el.find("mass")
+        try:
+            return float(m.text) if m is not None and m.text else base
+        except ValueError:
+            return base
+
+    def walk(parent):
+        nonlocal default
+        for el in parent:
+            tag = el.tag
+            if tag == "bone-default":
+                base = templates.get(el.get("extends"), default)
+                if el.get("name"):
+                    templates[el.get("name")] = own_mass(el, base)
+                else:
+                    default = own_mass(el, base)
+            elif tag == "bone":
+                name = el.get("name")
+                if name and name not in mass:
+                    mass[name] = own_mass(el, templates.get(el.get("template"), default))
+            elif tag in SHAPES:
+                for b in shape_bones.get(el.get("name"), ()):
+                    if b not in mass:
+                        mass[b] = default
+                        if default > 0:
+                            auto.append((el.get("name"), b))
+            elif tag in CONSTRAINTS:
+                held.add(el.get("bodyA"))
+                held.add(el.get("bodyB"))
+            elif tag == "constraint-group":
+                walk(el)
+
+    walk(root)
+    return [(s, b) for s, b in auto if b not in held]
+
+
+def check_nif(nif_path, resolver):
+    """None = no SMP; else (xml rel path, [(shape, bone)] or None if the XML is missing/unreadable)."""
+    rel = xml_rel(nif_path)
+    if rel is None:
+        return None
+    from nifly_env import NifFile
+    kind, src = resolver.resolve(rel)
+    if kind != "loose":
+        return rel, None
+    with open(src, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    nif = NifFile(nif_path)
+    return rel, falling(text, {s.name: list(s.bone_names) for s in nif.shapes})
+
+
+def main():
+    import glob
+    import make_projects
+    import resolve_mesh
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    flt = sys.argv[sys.argv.index("--filter") + 1].lower() if "--filter" in sys.argv else ""
+    base = os.path.join(make_projects.BS, "ShapeData")
+    res = resolve_mesh.Resolver()
+    smp = bad = unknown = 0
+    for d in sorted(glob.glob(os.path.join(base, "UBE Male Auto - *"))):
+        if flt not in d.lower():
+            continue
+        for nif in glob.glob(os.path.join(d, "*.nif")):
+            r = check_nif(nif, res)
+            if r is None:
+                continue
+            smp += 1
+            if r[1] is None:
+                unknown += 1
+                print(f"?? {os.path.basename(d)}: XML not readable ({r[0]})")
+            elif r[1]:
+                bad += 1
+                bones = sorted({b for _s, b in r[1]})
+                print(f"!! {os.path.basename(d)}: {len(bones)} bone(s) fall: {', '.join(bones)}")
+    print(f"SMP projects {smp}, with falling bones {bad}, XML not readable {unknown}")
+
+
+if __name__ == "__main__":
+    main()
