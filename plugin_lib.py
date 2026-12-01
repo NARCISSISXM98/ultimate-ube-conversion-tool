@@ -1,4 +1,4 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
 """Read Skyrim SE plugins (.esp/.esm/.esl): records of chosen top groups, subrecords, plugin locations."""
 import os
 import struct

@@ -1,4 +1,4 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
 """Minimal Skyrim SE (NIF 20.2.0.7, BS version 100) reader/patcher for BSTriShape vertex positions.
 
 Only vertex xyz (and the shape bounding sphere) are rewritten, in place, same byte length, so every

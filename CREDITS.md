@@ -1,7 +1,6 @@
 # Credits and third-party parts
 
-**UBE Male Tailor** is a HIMBO -> UBE fork of **UBE Tailor** - Copyright (C) 2026 Desertravel - and, like it, free
-software under the GNU General Public License v3 or later (`LICENSE`). The fork's changes are under the same license.
+**UBE Tailor** - Copyright (C) 2026 Desertravel. Free software: GNU General Public License v3 or later (`LICENSE`).
 
 ## Included in the download
 | Part | Author | License | Where |
@@ -12,17 +11,16 @@ software under the GNU General Public License v3 or later (`LICENSE`). The fork'
 | numpy | NumPy Developers | BSD-3-Clause (license in its `dist-info`) | https://numpy.org |
 | scipy | SciPy Developers | BSD-3-Clause (license in its `dist-info`) | https://scipy.org |
 
-The source code is the `.py` files next to `UBE Male Tailor.bat`; the original UBE Tailor is on
-https://github.com/YORICHIS/UBE-Tailor. PyNifly's source is
+The source code of UBE Tailor is the `.py` files next to `UBE Tailor.bat` (also on https://github.com/YORICHIS/UBE-Tailor). PyNifly's source is
 in its folder and on its GitHub page.
 
 ## Needed, NOT included (get them from their pages)
-- **UBE 2.0** (johnybungalow1 and lowresOutis) with `UBE_AllRace.esp` - its male BodySlide sets are read from your
-  installed mods - https://www.nexusmods.com/skyrimspecialedition/mods/92989
-- **HIMBO** (Kreiste) with its BodySlide files - the armor is read against its base body
-- a UBE male preset, e.g. made with **[LDD] UBE 2.0 Male Shape Shifters** - https://www.nexusmods.com/skyrimspecialedition/mods/164074
+- **UBE 2.0** and its optional file **Conversion references** - https://www.nexusmods.com/skyrimspecialedition/mods/92989
+  UBE Tailor reads the "3BA to UBE 2.0" reference and the UBE base body from your installed mods; it never copies,
+  ships or uploads them.
+- **CBBE 3BA (3BBB)** - https://www.nexusmods.com/skyrimspecialedition/mods/30174
 - **BodySlide and Outfit Studio** (Caliente, ousnius) - https://www.nexusmods.com/skyrimspecialedition/mods/201
-- optional **RaceMenu** / **OBody NG** for morphs in game
-None of these are copied, shipped or uploaded.
+- optional **RaceMenu** - https://www.nexusmods.com/skyrimspecialedition/mods/19080
+- optional **OBody NG** - https://www.nexusmods.com/skyrimspecialedition/mods/77016
 
-Thanks to all of them, and to Desertravel for UBE Tailor: this fork only automates what their work makes possible.
+Thanks to all of them: UBE Tailor only automates what their work makes possible.

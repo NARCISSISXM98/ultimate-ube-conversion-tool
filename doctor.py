@@ -1,5 +1,5 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
-"""UBE Male Tailor health check: looks for every problem we have met so far, and knows the fix for each one.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
+"""UBE Tailor health check: looks for every problem we have met so far, and knows the fix for each one.
 
   python tailor.py doctor [--fix] [--deep]
 
@@ -8,7 +8,7 @@ Each finding has a level:
   you   needs a step from the user (Batch Build in BodySlide, ticking a plugin while MO2 is open)
   info  nothing to repair, just to know (pieces the mod ships in the old LE format, meshes the mod never shipped)
 and, for "fix", the action that repairs it: convert (re-make the projects), qa (grade them), repoint (rebuild
-UBE Male Tailor.esp so it points at the built meshes and never at a mesh that does not exist), loadorder.
+UBE Tailor.esp so it points at the built meshes and never at a mesh that does not exist), loadorder.
 --deep also opens every converted HDT-SMP project to look for physics bones that would fall (slow).
 """
 import os
@@ -32,10 +32,10 @@ class Finding:
 
 
 def built_meshes():
-    """{'<path>_1.nif' lower, relative to meshes\\!UBEM: modified time} of every UBE mesh on disk."""
+    """{'<path>_1.nif' lower, relative to meshes\\!UBE: modified time} of every UBE mesh on disk."""
     out = {}
     for base in env.loose_dirs():
-        d = os.path.join(base, "meshes", env.MESH_PREFIX)
+        d = os.path.join(base, "meshes", "!UBE")
         if not os.path.isdir(d):
             continue
         for dp, _dn, fn in os.walk(d):
@@ -68,14 +68,8 @@ def check(deep=False, log=None):
 
     lo = tc.left_out(items)
     if lo:
-        out.append(Finding("left_out", "fix", f"{len(lo)} piece(s) left out of outfits you converted - still HIMBO, "
+        out.append(Finding("left_out", "fix", f"{len(lo)} piece(s) left out of outfits you converted - still 3BA, "
                            "they sink into or float over the UBE body", [i["base"] for i in lo], "convert"))
-    now_preset = env.preset()
-    other = [i["base"] for i in items if i["state"] in ("built", "done")
-             and "preset" in db.get(i["set"], {}) and db[i["set"]]["preset"] != now_preset]
-    if other:
-        out.append(Finding("preset", "fix", f"{len(other)} piece(s) were fitted to another UBE male preset than "
-                           f"'{now_preset}' - re-convert them so they sit on (not in) your body", other, "convert"))
     old = tc.outdated(items)
     if old:
         out.append(Finding("outdated", "fix", f"{len(old)} piece(s) converted with an older version of the Tailor",
@@ -112,7 +106,7 @@ def check(deep=False, log=None):
                 now = {(s, b) for s, b in mp.smp_falling(os.path.join(folder, f), res) if s not in ref_shapes}
                 if not now:
                     continue
-                src = next((p for p in (os.path.join(mp.WORK, "meshes", i["base"] + w) for w in ("_1.nif", "_0.nif"))
+                src = next((p for p in (os.path.join(mp.WORK, "meshes", i["base"] + w) for w in ("_1.nif", "_0.nif", ".nif"))
                             if os.path.isfile(p)), proj_src.get(i["base"].lower()))
                 if src and now <= mp.smp_falling(src, res):
                     theirs.append(i["base"])         # the same bones fall in the mod's own mesh: its design
@@ -132,7 +126,7 @@ def check(deep=False, log=None):
         import bodytri
         dup = []
         for base in env.loose_dirs():
-            d = os.path.join(base, "meshes", env.MESH_PREFIX)
+            d = os.path.join(base, "meshes", "!UBE")
             if not os.path.isdir(d):
                 continue
             for dp, _dn, fn in os.walk(d):
@@ -145,7 +139,7 @@ def check(deep=False, log=None):
                         except Exception:
                             pass
         if dup:
-            out.append(Finding("bodytri", "fix", f"{len(dup)} built mesh(es) read an old HIMBO morph file first - they "
+            out.append(Finding("bodytri", "fix", f"{len(dup)} built mesh(es) read an old 3BA morph file first - they "
                                "will not follow OBody / RaceMenu body presets (the body grows through them)",
                                dup, "bodytri"))
 
@@ -158,7 +152,7 @@ def check(deep=False, log=None):
     built = built_meshes()
     unbuilt, stale = [], []
     for i in conv:
-        rel = (i["base"] + "_1.nif").lower()
+        rel = (i["base"] + ("_1.nif" if i.get("weighted", True) else ".nif")).lower()
         osp = tc.osp_of(i["base"])
         if rel not in built:
             unbuilt.append(i["base"])
@@ -179,8 +173,8 @@ def check(deep=False, log=None):
         if not m3:
             continue
         key = m3.replace("/", "\\").lower()
-        if key.startswith(env.PREFIX_KEY):
-            gone += key[len(env.PREFIX_KEY):] not in conv_set
+        if key.startswith("!ube\\"):
+            gone += key[5:] not in conv_set
         else:
             to_new += key in conv_set
     add = len({i["file"] for i in items if i.get("file") and i["state"] == "built"})
@@ -188,7 +182,7 @@ def check(deep=False, log=None):
     add += len({i["foreign"] for i in items if i.get("foreign") and i["state"] == "built"
                 and i["foreign"].lower() not in (p.lower() for p in st["foreign"])})
     if to_new or gone or add:
-        out.append(Finding("patches", "fix", f"UBE Male Tailor.esp is out of date: {to_new} piece(s) can switch to their "
+        out.append(Finding("patches", "fix", f"UBE Tailor.esp is out of date: {to_new} piece(s) can switch to their "
                            f"built UBE mesh, {gone} point at a UBE mesh that does not exist (invisible piece), {add} "
                            "outfit mod(s) with converted pieces are not in it yet", [], "repoint"))
     if not env.output_mod_enabled() and (conv or merged_patch.merged_files()):
@@ -228,14 +222,11 @@ def fix(findings, preset=None, workers=6, log=print, stop=None):
         log("The game is running. Close it first.")
         return False
     todo = [f for f in findings if f.level == "fix"]
-    if any(f.action == "convert" for f in todo) and not (preset or env.preset()):
-        log("Pick your UBE male preset first (top right): converting fits the armor to it.")
-        todo = [f for f in todo if f.action != "convert"]
     bases = list(dict.fromkeys(b for f in todo if f.action == "convert" for b in f.items))
     made = []
     if bases:
         log(f"converting {len(bases)} piece(s)...")
-        made, failed = tc.convert(bases, workers, None, stop, preset=preset or env.preset())
+        made, failed = tc.convert(bases, workers, None, stop)
         log(f"   converted {len(made)}, failed {len(failed)}")
         for b, e in failed[:10]:
             log(f"   failed: {b}  {e[:140]}")
@@ -262,5 +253,5 @@ def fix(findings, preset=None, workers=6, log=print, stop=None):
             log(f"   MO2 is open: press F5 in MO2, enable the mod '{os.path.basename(env.OUT_MOD)}', tick "
                 + ", ".join(files) + " and keep it at the bottom")
     if bases:
-        log(f"Next: BodySlide -> Preset {env.build_preset_hint()} -> Build Morphs -> Batch Build, then Scan here.")
+        log("Next: Batch Build in BodySlide, then Scan here.")
     return True

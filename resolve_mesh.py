@@ -1,4 +1,4 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
 """Find which file the game actually uses for a mesh path (the MO2 profile picked in env.py).
 
 Loose files (overwrite, then mods by modlist priority, then the game's Data folder) beat BSAs; between BSAs the one

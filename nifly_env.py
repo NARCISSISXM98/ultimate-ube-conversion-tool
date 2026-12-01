@@ -1,4 +1,4 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
 """Shared helpers for the 3BA -> UBE outfit converter.
 
 - Loads PyNifly without Blender (env.find_pynifly(): bundled next to the tool, a folder picked in the settings,

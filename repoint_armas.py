@@ -1,4 +1,4 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
 """Which UBE meshes really exist, so the merged patch (merged_patch.py) only points armor addons at meshes that are
 there. A project that was made but not built in BodySlide yet must not count: the piece would be invisible.
 """
@@ -9,10 +9,10 @@ import env
 
 def converted_set():
     """UBE meshes that really exist as loose files - built by BodySlide into any enabled mod or overwrite, or
-    shipped by a mod or the game's Data folder: meshes\\!UBEM\\<path> -> '<path>' (lower case)."""
+    shipped by a mod or the game's Data folder: meshes\\!UBE\\<path> -> '<path>' (lower case)."""
     s = set()
     for base in env.loose_dirs():
-        d = os.path.join(base, "meshes", env.MESH_PREFIX)
+        d = os.path.join(base, "meshes", "!UBE")
         if not os.path.isdir(d):
             continue
         for dp, _dn, fn in os.walk(d):

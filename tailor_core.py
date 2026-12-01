@@ -1,5 +1,5 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
-"""UBE Male Tailor core: find HIMBO armor, turn it into UBE male BodySlide projects in parallel, grade the fit,
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
+"""UBE Tailor core: find 3BA outfits, turn them into UBE BodySlide projects in parallel, grade the fit,
 and patch the plugins so UBE races use the converted meshes.
 
 Used by tailor.py (command line) and tailor_gui.pyw (window). BodySlide itself does the final Batch Build.
@@ -11,12 +11,12 @@ import re
 import shutil
 import struct
 import subprocess
-import time
 import xml.etree.ElementTree as ET
 
 import numpy as np
 
 import make_projects as mp
+import s1_projects as s1
 import ube_field
 from collections import Counter
 
@@ -30,12 +30,12 @@ NORD = 0x00013746                      # NordRace: an armor addon that Nords can
 UBE_PLUGIN = env.UBE_PLUGIN
 UBE_RACE_RX = re.compile(r"^00UBE_(Breton|Imperial|Nord|Redguard|DarkElf|HighElf|WoodElf|Orc)Race(Vampire)?$", re.I)
 GRADES = {"A": "Excellent", "B": "OK", "C": "Needs review"}
-HIMBO_STATES = {"mod": "HIMBO project (from its mod)", "made": "HIMBO made here", "": "Will be made here"}
 STATES = {"pending": "Not converted", "built": "Project ready (needs patch)", "done": "Done",
           "native": "Native UBE", "nosupport": "Not supported", "head": "Head piece (skipped)",
           "oldrim": "Old LE mesh (port to SE first)", "missing": "Mesh missing in the mod"}
 
 
+CBBE_STATES = {"mod": "CBBE (its mod)", "made": "CBBE made here", "": "Will be made here"}
 KINDS = {"clothing": "Clothing only", "jewelry": "Jewelry & tails", "device": "Bondage devices",
          "body": "NPC body parts"}
 
@@ -53,7 +53,7 @@ def kind_of(base, slots, plugin):
 
 
 def set_name_of(base):
-    return mp.set_name_of(base)
+    return "UBE Auto - " + base.replace("/", "\\").replace("\\", " - ")
 
 
 def osp_of(base):
@@ -87,21 +87,21 @@ def save_db(db):
 
 
 # ---------------------------------------------------------------- scan
-def female_model(data):
-    """The female model (MOD3) of an armor addon as a mesh base (lower case, no _0/_1), or None."""
+def male_model(data):
+    """The male model (MOD2) of an armor addon as a mesh base (lower case, no _0/_1), or None."""
     for t, x in subrecords(data):
-        if t == b"MOD3":
-            mo = re.match(r"(?:!ube\\)?(.*)_[01]\.nif$", zstr(x).replace("/", "\\"), re.I)
+        if t == b"MOD2":
+            mo = re.match(r"(?:!ubem?\\)?(.*)_[01]\.nif$", zstr(x).replace("/", "\\"), re.I)
             return mo.group(1).lower() if mo else None
     return None
 
 
 def arma_info(data):
-    flags, m3, edid, rnam, races = 0, None, "", None, []   # m3: here the MALE model (MOD2)
+    flags, m3, edid, rnam, races = 0, None, "", None, []
     for t, x in subrecords(data):
         if t in (b"BOD2", b"BODT"):
             flags = struct.unpack_from("<I", x)[0]
-        elif t == b"MOD2":
+        elif t == b"MOD3":
             m3 = zstr(x)
         elif t == b"EDID":
             edid = zstr(x)
@@ -120,6 +120,23 @@ def merged_files():
 _RES = {}
 
 
+SINGLE_RX = re.compile(r"(.*?)(_[01])?\.nif$", re.I)
+
+
+def mesh_base(path):
+    """(base, single) of an armor addon's mesh path: 'x\\body_1.nif' -> ('x\\body', False); a mesh with no
+    _0 / _1 pair ('x\\veil.nif', the game uses it for every weight) -> ('x\\veil', True). (None, False) if not a nif."""
+    mo = SINGLE_RX.match(path)
+    if not mo:
+        return None, False
+    return mo.group(1), not mo.group(2)
+
+
+def mesh_file(base, single):
+    """The mesh the game loads for a piece: base_1.nif, or base.nif for a single-weight mesh."""
+    return base + (".nif" if single else "_1.nif")
+
+
 def mesh_exists(base):
     """True if the game can find the outfit mesh (_1 or _0, loose or in a loaded BSA). One resolver per scan."""
     r = _RES.get("r")
@@ -128,14 +145,14 @@ def mesh_exists(base):
     return any(r.resolve(base + s)[0] for s in ("_1.nif", "_0.nif", ".nif"))
 
 
-def is_outdated(rec):
-    """A project made with an older conversion method. Projects that were read from a HIMBO BodySlide project are
-    still right (methods 2 and 3 only changed armor WITHOUT one: stage 1, vanilla / SOS / SAM -> HIMBO)."""
+def is_outdated(rec, has_cbbe_project):
+    """A project made with an older conversion method. Method 3 only changed outfits WITHOUT a CBBE / 3BA BodySlide
+    project of their own (they now get one first) and method 4 only changed stage 1, so a method-2 / 3 project of an
+    outfit that has one is still right."""
     m = rec.get("method", 0)
     if m >= mp.METHOD:
         return False
-    src = (rec.get("src") or [""])[0] or ""
-    return not (m >= 1 and "\\shapedata\\" in src.lower())
+    return not (m >= 2 and has_cbbe_project)
 
 
 def outdated(items):
@@ -145,7 +162,7 @@ def outdated(items):
 
 def outfit_mates(chosen, items):
     """Not-yet-converted pieces of the same outfits (mesh folders) as the chosen ones, so a conversion always
-    covers the whole outfit: a HIMBO piece worn over the UBE body sinks in or floats."""
+    covers the whole outfit: a 3BA piece worn over the UBE body sinks in or floats."""
     folders = {os.path.dirname(i["base"]).lower() for i in chosen}
     have = {i["base"].lower() for i in chosen}
     return [i for i in items if i["state"] == "pending" and i["base"].lower() not in have
@@ -159,7 +176,7 @@ def to_fix(items):
 
 def left_out(items):
     """Pieces not converted although another piece of the same outfit (same mesh folder) is: worn together, the
-    HIMBO one no longer fits the UBE body under it (it sinks in or floats). Returns the items."""
+    3BA one no longer fits the UBE body under it (it sinks in or floats). Returns the items."""
     folder = lambda i: os.path.dirname(i["base"]).lower()
     started = {folder(i) for i in items if i["state"] in ("built", "done")}
     return [i for i in items if i["state"] == "pending" and folder(i) in started]
@@ -177,7 +194,7 @@ def slot53_models(path):
     out = set()
     for d in own:
         if bod(d) & 4 and not bod(d) & 1 << 23:
-            m3 = next((zstr(x) for t, x in subrecords(d) if t == b"MOD2"), "")
+            m3 = next((zstr(x) for t, x in subrecords(d) if t == b"MOD3"), "")
             if m3:
                 out.add(m3.replace("/", "\\").lower())
     return out
@@ -280,54 +297,50 @@ def scan():
         if not m3:          # head slots are judged by the mesh when converting: a veil or a hood that drapes onto
             continue        # the shoulders needs a UBE version, a helmet or hair that stays on the head is skipped
         path = m3.replace("/", "\\")
-        low = path.lower()
-        ube = low.startswith(env.PREFIX_KEY)            # our converted male mesh
-        other = low.startswith("!ube\\")              # a male UBE mesh another mod ships
+        ube = path.lower().startswith("!ube\\")
         if ube:
-            path = path[len(env.PREFIX_KEY):]
-        elif other:
             path = path[5:]
-        mo = re.match(r"(.*)_[01]\.nif$", path, re.I)
-        # single-weight mesh (no _0/_1, e.g. many male-only armors): converted like a weighted one - BodySlide builds
-        # it as _0/_1 under !UBEM and the patch points the armor addon at <path>_1.nif
-        base = mo.group(1) if mo else re.sub(r"\.nif$", "", path, flags=re.I)
+        base, single = mesh_base(path)
+        if base is None:
+            continue
         it = items.get(base.lower())
         if it is None:
             it = items[base.lower()] = {"base": base, "plugin": plugin, "edids": [], "slots": set(),
-                                        "weighted": bool(mo), "ube_all": True, "ube_any": False, "file": pfile,
-                                        "foreign": foreign, "native": False}
+                                        "weighted": not single, "ube_all": True, "ube_any": False, "file": pfile,
+                                        "foreign": foreign, "files": set(), "foreigns": set()}
+        if pfile:                         # every outfit plugin using this mesh, not just the first one seen: a mod
+            it["files"].add(pfile)        # shipped twice (a standalone copy + a collection) needs both patched
+            it["file"] = it["file"] or pfile
+        if foreign:
+            it["foreigns"].add(foreign)
+            it["foreign"] = it["foreign"] or foreign
         it["edids"].append(edid)
         it["slots"] |= slots
         it["ube_all"] &= ube
         it["ube_any"] |= ube
-        it["native"] |= other
     out = []
     db = load_db()
     _RES.clear()                          # mods may have changed since the last scan
     try:
-        own_himbo = himbo_sources()
+        own_cbbe = cbbe_sources()
     except Exception:
-        own_himbo = {}
+        own_cbbe = {}
     for it in items.values():
         it["set"] = set_name_of(it["base"])
         proj = os.path.exists(osp_of(it["base"]))
         if proj:
             it["state"] = "done" if it["ube_all"] else "built"
-        elif it["ube_any"] or it["native"] or db.get(it["set"], {}).get("native"):
-            it["state"] = "native"       # a male UBE mesh from another mod (installed by the user): never touched
+        elif it["ube_any"]:
+            it["state"] = "native"       # a UBE mesh from another mod (installed by the user): never touched
         elif db.get(it["set"], {}).get("oldrim"):
             it["state"] = "oldrim"       # the mod ships a Skyrim LE mesh
         elif db.get(it["set"], {}).get("missing") and not mesh_exists(it["base"]):
             it["state"] = "missing"      # the mod points at a mesh it never shipped (checked again each scan)
         else:
-            it["state"] = "pending"
-        it["outdated"] = it["state"] in ("built", "done") and is_outdated(db.get(it["set"], {}))
-        if it["base"].lower() in own_himbo:
-            it["himbo"] = "mod"
-        elif os.path.exists(mp.osp_path(it["base"], mp.HIMBO)):
-            it["himbo"] = "made"
-        else:
-            it["himbo"] = ""
+            it["state"] = "pending"     # single-weight meshes (veils, capes without _0 / _1) convert too
+        has = it["base"].lower() in own_cbbe
+        it["outdated"] = it["state"] in ("built", "done") and is_outdated(db.get(it["set"], {}), has)
+        it["cbbe"] = "mod" if has else "made" if os.path.exists(s1.osp_path(it["base"], s1.CBBE)) else ""
         it["via"] = db.get(it["set"], {}).get("via", "")
         it["slots"] = sorted(it["slots"])
         it["kind"] = kind_of(it["base"], it["slots"], it["plugin"])
@@ -479,8 +492,10 @@ def repoint(dry=False, items=None):
     import merged_patch
     if items is None:
         items = scan()
-    add = sorted({i["file"] for i in items if i.get("file") and i["state"] == "built"}, key=str.lower)
-    add_f = sorted({i["foreign"] for i in items if i.get("foreign") and i["state"] == "built"}, key=str.lower)
+    add = sorted({f for i in items if i["state"] == "built" for f in i.get("files") or ([i["file"]] if i.get("file") else [])},
+                 key=str.lower)
+    add_f = sorted({f for i in items if i["state"] == "built"
+                    for f in i.get("foreigns") or ([i["foreign"]] if i.get("foreign") else [])}, key=str.lower)
     st = merged_patch.load_state()
     lines = [f"outfit mod(s) with converted pieces to add to the patch: {len(add)}"] if add else []
     if add_f:
@@ -507,30 +522,27 @@ def repoint(dry=False, items=None):
 _G = {}
 
 
-def _init(preset, stage1=False):
-    _G["pv"] = mp.preset_values(preset)
+def _init(stage1=False):
+    _G["ref"] = ube_field.load_cache()
     _G["refs"] = mp.load_refs()
-    _G["ref"] = ube_field.load_cache(_G["pv"], dst=_G["refs"])
     _G["resolver"] = Resolver()
     if stage1:
-        _init_stage1("himbo")
+        _init_stage1()
 
 
-def _init_stage1(family, log=None):
-    """Stage 1 references of a body family (the main process builds the caches first, workers only load them)."""
-    import body_refs
-    import stage_field
-    key = "s1_" + family
-    if key not in _G:
-        tgt = body_refs.target_parts(family)
-        _G[key] = (stage_field.load_sources(family, tgt=tgt, log=log or (lambda *_a: None)), tgt,
-                   stage1_values(family))
-    return _G[key]
+def _init_stage1(log=None):
+    """Stage 1 references (vanilla -> CBBE 3BA). The main process builds the caches first; workers only load them."""
+    import s1_field
+    import s1_refs
+    if "s1" not in _G:
+        tgt = s1_refs.cbbe_parts()
+        _G["s1"] = (s1_field.load_sources("cbbe", tgt=tgt, log=log or (lambda *_a: None)), tgt, stage1_values())
+    return _G["s1"]
 
 
-def stage1_values(family):
-    """Preset values the first stage anti-clips at: the body's zero shape, or the preset set in the settings."""
-    name = env.stage1_preset(family)
+def stage1_values():
+    """Preset values stage 1 anti-clips the CBBE version at: 3BA's zero shape, or settings 'cbbe_preset'."""
+    name = env.stage1_preset("cbbe")
     if not name:
         return {}
     try:
@@ -539,60 +551,50 @@ def stage1_values(family):
         return {}
 
 
-def stage1(base, src, slots, family, lines, resolver):
-    """Stage 1 of one armor: a HIMBO (CBBE) project for armor made for another body. Returns (set name or None,
-    source label, the project's zero-slider nif = the armor on the target body). None set name: the mesh already
-    carries the target body, so the original mesh is used as it is."""
-    sources, tgt, pv = _init_stage1(family)
-    target = mp.TARGETS[family]
+def stage1(base, src, slots, lines, resolver, single=False):
+    """Stage 1 of one outfit: a CBBE 3BA project for an outfit made for another body. Returns (set name or None,
+    source label, nif for stage 2). None set name: the mesh is already CBBE-shaped and is used as it is."""
+    sources, tgt, pv = _init_stage1()
     sub = []
     try:
-        name = mp.make_project(base, src, sources, tgt, resolver, log=sub.append, slots=slots, pv=pv, target=target)
-    except mp.NativeTarget:
-        lines.append(f"   stage 1: already on the {family.upper()} body - used as it is")
-        return None, mp.stage_label(family), src
+        name = s1.make_project(base, src, sources, tgt, resolver, log=sub.append, slots=slots, pv=pv, target=s1.CBBE,
+                               single=single)
+    except s1.NativeTarget:
+        lines.append("   stage 1: already on the CBBE body - used as it is")
+        return None, "already CBBE-shaped", src
+    except s1.HeadPiece as e:
+        raise mp.HeadPiece(str(e)) from None
+    except s1.OldrimMesh as e:
+        raise mp.OldrimMesh(str(e)) from None
     lines += ["   stage 1: " + l for l in sub if not l.startswith("SOURCE: ")]
     label = next((l[8:] for l in sub if l.startswith("SOURCE: ")), "")
-    return name, label, mp.shape_nif(base, target)
-
-
-def _log_failure(base, lines):
-    """Full traceback of a failed conversion in work\\failures.log (the window's log line is cut short)."""
-    import traceback
-    try:
-        with open(os.path.join(env.WORK, "failures.log"), "a", encoding="utf-8") as f:
-            f.write(f"==== {time.strftime('%Y-%m-%d %H:%M:%S')}  {base}\n")
-            f.write("\n".join(lines[-20:]) + "\n" + traceback.format_exc() + "\n")
-    except OSError:
-        pass
+    return name, label, s1.shape_nif(base, s1.CBBE)
 
 
 def _convert_one(job):
-    base, src, slots, need_s1, shared = job
+    base, src, slots, need_s1, shared = job[:5]
+    single = job[5] if len(job) > 5 else False
     lines = []
     try:
-        s1, via = None, ""
+        s1name, via = None, ""
         if need_s1:
-            s1, via, src = stage1(base, src, slots, "himbo", lines, _G["resolver"])
+            s1name, via, src = stage1(base, src, slots, lines, _G["resolver"], single)
         name = mp.make_project(base, src, _G["ref"], _G["refs"], _G["resolver"], log=lines.append, slots=slots,
-                               pv=_G["pv"])
+                               single=single)
         if need_s1:
-            lines.append(f"STAGE1: {s1 or ''}|{via}|{'shared' if shared else ''}")
+            lines.append(f"STAGE1: {s1name or ''}|{via}|{'shared' if shared else ''}")
         return base, name, lines, None
     except mp.HeadPiece as e:
         return base, None, lines, "HEAD: " + str(e)
     except mp.OldrimMesh as e:
         return base, None, lines, "OLDRIM: " + str(e)
-    except mp.NativeUbe as e:
-        return base, None, lines, "NATIVE: " + str(e)
     except Exception as e:
-        _log_failure(base, lines)
         return base, None, lines, repr(e)
 
 
-def _projects_map():
-    """{output mesh base lower: [source nif, is HIMBO]} of the BodySlide projects of enabled mods (UBE outputs and
-    ours excluded). Cached per mod list."""
+def project_sources():
+    """{output mesh base, lower-case: source nif} of the 3BA/CBBE BodySlide projects in enabled mods.
+    Used for outfits that were never built (the mod ships only the BodySlide project). Cached per mod list."""
     ml = os.path.join(env.PROFILE, "modlist.txt")
     st = os.stat(ml)
     key = [st.st_mtime, st.st_size]
@@ -600,10 +602,32 @@ def _projects_map():
     try:
         with open(cache, encoding="utf-8") as f:
             c = json.load(f)
-        if c.get("key") == key and c.get("v") == 3:
-            return c["map"]
-    except (OSError, ValueError, KeyError):
+        if c.get("key") == key and c.get("v") == 2:
+            return {k: v[0] for k, v in c["map"].items()}
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
         pass
+    return {k: v[0] for k, v in _projects_map(key, cache).items()}
+
+
+def cbbe_sources():
+    """{output mesh base, lower-case: source nif} of the CBBE / 3BA BodySlide projects other mods ship (ours excluded):
+    outfits with one go straight to UBE; outfits without one get a CBBE 3BA project first (stage 1)."""
+    ml = os.path.join(env.PROFILE, "modlist.txt")
+    st = os.stat(ml)
+    key = [st.st_mtime, st.st_size]
+    cache = os.path.join(env.WORK, "tailor_projects.json")
+    try:
+        with open(cache, encoding="utf-8") as f:
+            c = json.load(f)
+        if c.get("key") == key and c.get("v") == 2:
+            return {k: v[0] for k, v in c["map"].items() if v[1]}
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        pass
+    return {k: v[0] for k, v in _projects_map(key, cache).items() if v[1]}
+
+
+def _projects_map(key, cache):
+    """{base: [source nif, is CBBE / 3BA]} of every non-UBE BodySlide project in enabled mods; written to the cache."""
     out = {}
     ours = os.path.normcase(os.path.join(mp.BS, "SliderSets"))
     for d in env.bodyslide_dirs("SliderSets"):     # highest priority first
@@ -623,40 +647,27 @@ def _projects_map():
                 op = op.strip().replace("/", "\\").strip("\\")
                 op = op[7:] if op.lower().startswith("meshes\\") else ("" if op.lower() == "meshes" else op)
                 if op.lower().startswith("!ube"):
-                    continue                       # already a UBE project (UBE's own, UBE Tailor's or ours)
+                    continue                       # already a UBE project
                 src = os.path.join(os.path.dirname(d), "ShapeData", folder, srcf)
                 if os.path.isfile(src):
-                    k = (op + "\\" + of.strip()).strip("\\").lower()
-                    if k not in out:
-                        xml = ET.tostring(ss, encoding="unicode").lower()
-                        out[k] = [src, "himbo" in xml, bool(re.search(r"cbbe|3ba", xml))]
+                    xml = ET.tostring(ss, encoding="unicode").lower()
+                    out.setdefault(os.path.join(op, of.strip()).lower(), [src, bool(re.search(r"cbbe|3ba", xml))])
     with open(cache, "w", encoding="utf-8") as f:
-        json.dump({"key": key, "v": 3, "map": out}, f)
+        json.dump({"key": key, "v": 2, "map": out}, f)
     return out
-
-
-def project_sources():
-    """{output mesh base, lower-case: source nif} of the BodySlide projects in enabled mods."""
-    return {k: v[0] for k, v in _projects_map().items()}
-
-
-def himbo_sources():
-    """{output mesh base, lower-case: source nif} of the HIMBO BodySlide projects: their source nif is the armor at
-    HIMBO's ZERO sliders - the shape the HIMBO -> UBE reference is made for. The built mesh in the game is at the
-    user's HIMBO preset instead, so these come first."""
-    return {k: v[0] for k, v in _projects_map().items() if v[1]}
 
 
 SRC_SIG = os.path.join(env.WORK, "tailor_sources.json") if env.WORK else None
 SOURCE_SIGS = {}                         # base -> signature of the source used by the last prepare_sources()
-HAS_HIMBO = {}                           # base -> True when another mod ships the armor's HIMBO BodySlide project
+HAS_CBBE = {}                            # base -> True when another mod ships the outfit's CBBE / 3BA BodySlide project
+SINGLE = {}                              # base -> True: a single-weight mesh (base.nif, no _0 / _1 pair)
 
 
 def source_sig(resolver, base):
     """(kind, path, meshes-relative name, signature) of the mesh the game uses for an outfit: _1.nif, or _0.nif
     when the mod ships only that one. signature = [file, modified time, size] (the BSA's for a packed mesh), so a
     mod update shows as a changed signature. kind None when the game has neither."""
-    for w in ("_1.nif", "_0.nif", ".nif"):      # .nif: single-weight mesh
+    for w in ("_1.nif", "_0.nif", ".nif"):
         rel = base + w
         kind, src = resolver.resolve(rel)
         if kind:
@@ -760,11 +771,10 @@ def _copy_weight0(resolver, base, src1, read_from_bsa, overwrite=True, hint=None
         os.remove(tmp)
 
 
-def prepare_sources(bases, log=None, family="himbo"):
+def prepare_sources(bases, log=None):
     """{base: source nif or None}. Each outfit's winning mesh is copied into work\\src, and copied again when the
     mod changed it (the copy is checked against the source's signature). Packed meshes are read straight out of
-    their BSA. Armor with a HIMBO BodySlide project uses that project's zero-slider source nif first; armor that
-    was never built uses any BodySlide project's source nif."""
+    their BSA. Outfits that were never built use their 3BA BodySlide project's source nif."""
     from resolve_mesh import read_from_bsa
     resolver = Resolver()
     try:
@@ -773,29 +783,28 @@ def prepare_sources(bases, log=None, family="himbo"):
     except (OSError, ValueError):
         sigs = {}
     srcs = {}
-    himbo = himbo_sources() if family == "himbo" else {}
+    cb = cbbe_sources()
     for base in bases:
-        hp = himbo.get(base.lower())
-        HAS_HIMBO[base] = bool(hp)
-        if hp:                              # the armor's own HIMBO project, at zero sliders: the best source
-            st = os.stat(hp)
-            srcs[base] = hp
-            SOURCE_SIGS[base] = [os.path.normcase(hp), int(st.st_mtime), st.st_size]
-            continue
-        # the armor's ORIGINAL mesh - never one BodySlide built over it (stage 1 builds to the armor's own path)
-        kind, src, rel, sig = original_sig(resolver, base)
-        orig = os.path.join(env.WORK, "orig_f" if family == "cbbe" else "orig", "meshes", rel or "")
+        HAS_CBBE[base] = base.lower() in cb
+        # outfits with their own CBBE / 3BA project: the game's mesh, as before. Vanilla outfits (stage 1): their
+        # ORIGINAL mesh - never the CBBE version BodySlide built over it (stage 1 builds to the outfit's own path)
+        if HAS_CBBE[base]:
+            kind, src, rel, sig = source_sig(resolver, base)
+        else:
+            kind, src, rel, sig = original_sig(resolver, base)
         srcs[base] = None
         if not kind:
-            # the mod no longer ships it: a copy kept by an earlier version is all there is
-            for w in ("_1.nif", "_0.nif", ".nif"):
-                o = os.path.join(env.WORK, "orig_f" if family == "cbbe" else "orig", "meshes", base + w)
-                if os.path.isfile(o) and o.lower().endswith(w):
-                    st = os.stat(o)
-                    srcs[base] = o
-                    SOURCE_SIGS[base] = [os.path.normcase(o), int(st.st_mtime), st.st_size]
-                    break
+            if not HAS_CBBE[base]:            # the mod no longer ships it: a copy kept earlier is all there is
+                for w in ("_1.nif", "_0.nif", ".nif"):
+                    o = os.path.join(env.WORK, "orig", "meshes", base + w)
+                    if os.path.isfile(o):
+                        st = os.stat(o)
+                        srcs[base] = o
+                        SINGLE[base] = w == ".nif"
+                        SOURCE_SIGS[base] = [os.path.normcase(o), int(st.st_mtime), st.st_size]
+                        break
             continue
+        SINGLE[base] = mesh_base(rel)[1]
         dst = os.path.join(mp.WORK, "meshes", rel)
         if not (os.path.isfile(dst) and sigs.get(rel.lower()) == sig):
             os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -812,22 +821,24 @@ def prepare_sources(bases, log=None, family="himbo"):
             sigs[rel.lower()] = sig
         srcs[base] = dst
         SOURCE_SIGS[base] = sig
-        try:                                  # keep a copy of the original (used if the mod later removes it)
-            os.makedirs(os.path.dirname(orig), exist_ok=True)
-            if not (os.path.isfile(orig) and os.path.getsize(orig) == os.path.getsize(dst)
-                    and int(os.path.getmtime(orig)) == int(os.path.getmtime(dst))):
-                shutil.copy2(dst, orig)
-        except OSError:
-            pass
-        # stage 1 converts from the _0 mesh (HIMBO refit guide): the original _0 goes next to the _1 copy
-        if rel.lower().endswith("_1.nif"):
-            _copy_weight0(resolver, base, dst, read_from_bsa, overwrite=True, hint=(kind, src))
+        if not HAS_CBBE[base]:
+            orig = os.path.join(env.WORK, "orig", "meshes", rel)
+            try:                              # keep a copy of the original (used if the mod later removes it)
+                os.makedirs(os.path.dirname(orig), exist_ok=True)
+                if not (os.path.isfile(orig) and os.path.getsize(orig) == os.path.getsize(dst)
+                        and int(os.path.getmtime(orig)) == int(os.path.getmtime(dst))):
+                    shutil.copy2(dst, orig)
+            except OSError:
+                pass
+            # stage 1 converts from the _0 mesh (refit guide): the original _0 goes next to the _1 copy
+            if rel.lower().endswith("_1.nif"):
+                _copy_weight0(resolver, base, dst, read_from_bsa, overwrite=True, hint=(kind, src))
     with open(SRC_SIG, "w", encoding="utf-8") as f:
         json.dump(sigs, f)
     missing = [b for b in bases if not srcs[b]]
     if missing:
         if log:
-            log(f"{len(missing)} piece(s) were never built: looking for their BodySlide projects")
+            log(f"{len(missing)} outfit(s) were never built: looking for their 3BA BodySlide projects")
         proj = project_sources()
         for b in missing:
             srcs[b] = proj.get(b.lower())
@@ -859,36 +870,31 @@ def _pool(workers, init, args=()):
     return multiprocessing.get_context("spawn").Pool(workers, initializer=init, initargs=args)
 
 
-def convert(bases, workers=6, on=None, stop=None, preset=None):
-    """Make UBE male projects for the mesh bases, fitted to and anti-clipped at the UBE male `preset` (default:
-    the saved one). on(i, total, base, set name or None, error or None, log lines)."""
-    preset = env.preset() if preset is None else preset
-    pv = mp.preset_values(preset)        # raises NoPreset at once: there is no male body without a preset
-    notes = mp.check_preset(mp.load_refs(), pv)   # raises PresetProblem before anything is written
+def convert(bases, workers=6, on=None, stop=None):
+    """Make UBE projects for the mesh bases. on(i, total, base, set name or None, error or None, log lines)."""
     db = load_db()
     total = len(bases)
-    for n in notes:
-        if on:
-            on(0, total, n, None, None, [])
     srcs = prepare_sources(bases, log=(lambda s: on(0, total, s, None, None, [])) if on else None)
     # biped slots per piece (from the patches): a stocking that does not take the feet slot gets flat feet
-    slot_map, female = {}, set()
+    slot_map, male = {}, set()
     for _plugin, data in _patch_armas():
         _e, m3, slots, _r, _a = arma_info(data)
         if m3:
-            mo = re.match(r"(?:!ubem?\\)?(.*?)(?:_[01])?\.nif$", m3.replace("/", "\\"), re.I)
-            if mo:
-                slot_map.setdefault(mo.group(1).lower(), set()).update(slots)
-        fm = female_model(data)
-        if fm:
-            female.add(fm)
+            b0, _single = mesh_base(re.sub(r"^!ube\\", "", m3.replace("/", "\\"), flags=re.I))
+            if b0:
+                slot_map.setdefault(b0.lower(), set()).update(slots)
+        mm = male_model(data)
+        if mm:
+            male.add(mm)
     made, failed, i = [], [], 0
+    made_s1 = []
     jobs = []
     for b in bases:
         if srcs.get(b):
-            # no HIMBO project of its own: the armor is made for vanilla / SOS / SAM -> HIMBO first (stage 1). A mesh
-            # the female model uses too gets the project, but it is not built (it would replace the female mesh)
-            jobs.append((b, srcs[b], slot_map.get(b.lower()), not HAS_HIMBO.get(b), b.lower() in female))
+            # no CBBE / 3BA project of its own: the outfit is made for the vanilla body -> CBBE 3BA first (stage 1).
+            # A mesh the male model uses too gets the project, but it is not built (it would replace the male mesh)
+            jobs.append((b, srcs[b], slot_map.get(b.lower()), not HAS_CBBE.get(b), b.lower() in male,
+                         SINGLE.get(b, False)))
         else:                               # fail at once instead of letting a worker search for it
             i += 1
             msg = ("MISSING: the mod does not ship this mesh (no _1/_0 nif loose, in a BSA or as a BodySlide "
@@ -897,35 +903,34 @@ def convert(bases, workers=6, on=None, stop=None, preset=None):
             if on:
                 on(i, total, b, None, msg, [])
     need_s1 = any(j[3] for j in jobs)
-    made_s1 = []
     if need_s1:
         try:
-            srcs1, _t, _pv = _init_stage1("himbo", log=(lambda s: on(0, total, s, None, None, [])) if on else None)
+            srcs1, _t, _pv = _init_stage1(log=(lambda s: on(0, total, s, None, None, [])) if on else None)
             if on:
-                on(0, total, "Stage 1 (-> HIMBO) source bodies: " + ", ".join(lb for lb, _d in srcs1), None, None, [])
+                on(0, total, "Stage 1 (-> CBBE 3BA) source bodies: " + ", ".join(lb for lb, _d in srcs1), None, None,
+                   [])
         except Exception as e:
-            raise mp.NoPreset(f"armor without a HIMBO BodySlide project needs HIMBO's body first: {e}") from None
+            raise ube_field.MissingReference("outfits without a CBBE / 3BA BodySlide project need CBBE 3BA's "
+                                             f"BodySlide files first: {e}") from None
     if jobs:
-        ube_field.load_cache(pv)          # build the reference cache once here, not in every worker at the same time
-        with _pool(max(1, min(workers, len(jobs))), _init, (preset, need_s1)) as pool:
+        ube_field.load_cache()            # build the reference cache once here, not in every worker at the same time
+        with _pool(max(1, min(workers, len(jobs))), _init, (need_s1,)) as pool:
             for base, name, lines, err in _results(pool, _convert_one, jobs, stop):
                 i += 1
                 if err and err.startswith("HEAD: "):
                     db[set_name_of(base)] = {"base": base, "head": True}     # listed as a head piece from now on
                 elif err and err.startswith("OLDRIM: "):
                     db[set_name_of(base)] = {"base": base, "oldrim": True}   # listed as "old format" from now on
-                elif err and err.startswith("NATIVE: "):
-                    db[set_name_of(base)] = {"base": base, "native": True}   # already UBE: listed as native
                 elif err:
                     failed.append((base, err))
                 else:
                     made.append(name)
                     line = next((l for l in lines if l.startswith("== ")), "")
-                    db[name] = {"base": base, "log": line, "method": mp.METHOD, "preset": preset,
+                    db[name] = {"base": base, "heel": "HEELS" in line, "log": line, "method": mp.METHOD,
                                 "src": SOURCE_SIGS.get(base)}      # to notice when the mod updates the mesh
-                    s1 = next((l[8:] for l in lines if l.startswith("STAGE1: ")), None)
-                    if s1 is not None:
-                        s1name, via, shared = s1.split("|")
+                    st1 = next((l[8:] for l in lines if l.startswith("STAGE1: ")), None)
+                    if st1 is not None:
+                        s1name, via, shared = st1.split("|")
                         db[name]["via"] = via
                         if s1name:
                             db[s1name] = {"base": base, "stage": 1, "via": via, "method": mp.METHOD,
@@ -937,11 +942,11 @@ def convert(bases, workers=6, on=None, stop=None, preset=None):
                 if i % 25 == 0:
                     mp.write_group(made)
                     if made_s1:
-                        mp.write_group(made_s1, mp.HIMBO)
+                        s1.write_group(made_s1, s1.CBBE)
                     save_db(db)
     mp.write_group(made)
     if made_s1:
-        mp.write_group(made_s1, mp.HIMBO)
+        s1.write_group(made_s1, s1.CBBE)
     save_db(db)
     return made, failed
 
@@ -952,8 +957,6 @@ def preset_dirs():
 
 
 def list_presets():
-    """Names of the BodySlide presets for UBE's male body (in one of the groups UBE's male set is in)."""
-    groups = set(mp.ube_male_groups()) | {mp.GROUP}
     names = []
     for d in preset_dirs():
         for fn in os.listdir(d):
@@ -964,9 +967,7 @@ def list_presets():
             except ET.ParseError:
                 continue
             for p in root.iter("Preset"):
-                gs = {g.get("name") for g in p.findall("Group")}
-                male_set = "male" in (p.get("set") or "").lower() and "female" not in (p.get("set") or "").lower()
-                if (gs & groups or male_set) and p.get("name") not in names:
+                if any(g.get("name") == "UBE" for g in p.findall("Group")) and p.get("name") not in names:
                     names.append(p.get("name"))
     return sorted(names, key=str.lower)
 
@@ -990,12 +991,29 @@ def preset_values(name):
 
 
 def _slider_value(attrs, pv, size):
-    return mp.slider_value(attrs, pv, size)
+    v = pv.get(attrs.get("name"), {}).get(size, float(attrs.get(size, 0) or 0))
+    return 100 - v if attrs.get("invert") == "true" else v
 
 
-def body_surface(refs, pv, w):
-    """UBE male body + feet + hands at the preset (weight w), as one triangle surface with face normals."""
-    return mp.body_surface(refs, pv, w)
+def body_surface(refs, pv, w, heel):
+    """UBE body + feet + hands at the preset (weight w), as one triangle surface with face normals."""
+    size = "big" if w else "small"
+    SV, SF, off = [], [], 0
+    for r in refs:
+        v = r.verts.copy()
+        for name, (attrs, dn) in r.sliders.items():
+            if attrs.get("zap") == "true" or attrs.get("uv") == "true" or not dn or dn not in r.osd:
+                continue
+            val = 100.0 if (heel and r.key == "feet" and name == mp.HEEL) else _slider_value(attrs, pv, size)
+            if val:
+                v += val / 100.0 * r.osd[dn]
+        SV.append(v)
+        SF.append(r.tris + off)
+        off += len(v)
+    SV, SF = np.vstack(SV), np.vstack(SF)
+    FN = np.cross(SV[SF[:, 1]] - SV[SF[:, 0]], SV[SF[:, 2]] - SV[SF[:, 0]])
+    FN /= np.linalg.norm(FN, axis=1, keepdims=True) + 1e-12
+    return SV, SF, FN
 
 
 def _osd_sparse(path):
@@ -1023,7 +1041,7 @@ def outfit_at_preset(set_name, pv, w, ref_names):
     zapped = {d.get("target") for sl in ss.findall("Slider") if sl.get("zap") == "true" for d in sl.findall("Data")}
     P = {}
     for s in nif.shapes:
-        if s.name in ref_names or s.name in zapped or re.match(r"(virtual|collision)", s.name, re.I):
+        if s.name in ref_names or s.name in zapped or re.match(r"(virtual|3ba|collision)", s.name, re.I):
             continue
         if not (s.textures.get("Diffuse") or ""):
             continue                       # untextured helper (physics collision body)
@@ -1078,7 +1096,7 @@ def motion_check(set_name, refs):
     for s in nif.shapes:
         if s.name in ref_names or s.name in zapped or not s.bone_names or not (s.textures.get("Diffuse") or ""):
             continue
-        if re.match(r"(virtual|collision)", s.name, re.I) or not ube_weights._is_plain(s.global_to_skin):
+        if re.match(r"(virtual|3ba|collision)", s.name, re.I) or not ube_weights._is_plain(s.global_to_skin):
             continue
         P = np.array(s.verts, dtype=np.float64) - np.array(s.global_to_skin.translation[:], dtype=np.float64)
         d, I = knn(U, P, 8)
@@ -1132,18 +1150,17 @@ def _init_qa():
 
 
 def _qa_one(args):
-    set_name, preset = args
+    set_name, heel, preset = args
     try:
         refs = _G["refs"]
         if preset not in _G["pv"]:
             _G["pv"][preset] = preset_values(preset)
-            mp.check_preset(refs, _G["pv"][preset])   # a grade against a body that is not male would mislead
         pv = _G["pv"][preset]
         res = {"preset": preset, "verts": 0, "worst": 0.0}
         for w in (0, 1):
-            key = (preset, w)
+            key = (preset, w, bool(heel))
             if key not in _G["surf"]:
-                _G["surf"][key] = body_surface(refs, pv, w)
+                _G["surf"][key] = body_surface(refs, pv, w, heel)
             P = outfit_at_preset(set_name, pv, w, {r.shape for r in refs})
             n_in, nv = 0, 0
             for p in P.values():
@@ -1163,7 +1180,7 @@ def _qa_one(args):
 def qa(set_names, preset, workers=6, on=None, stop=None):
     """Grade projects at a preset. on(i, total, set name, result or None, error or None)."""
     db = load_db()
-    jobs = [(n, preset) for n in set_names]
+    jobs = [(n, db.get(n, {}).get("heel", False), preset) for n in set_names]
     results = {}
     if jobs:
         with _pool(max(1, min(workers, len(jobs))), _init_qa) as pool:

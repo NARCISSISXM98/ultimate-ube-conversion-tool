@@ -1,4 +1,4 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
 """HDT-SMP safety check for converted outfits.
 
 An SMP physics XML is read top to bottom. A bone that a <per-vertex-shape>/<per-triangle-shape> is skinned to
@@ -7,7 +7,7 @@ the default mass before their cloth bones, so an undeclared bone becomes a free 
 floor - dragging the real skeleton bone with it (head on the ground, legs melting into pillars).
 The converter must therefore never add bones to shapes of a nif that carries an SMP XML.
 
-  python smp_check.py [--filter TEXT]     scan the "UBE Male Auto" projects, list bones that would fall
+  python smp_check.py [--filter TEXT]     scan the "UBE Auto" projects, list bones that would fall
 """
 import os
 import re
@@ -108,7 +108,7 @@ def main():
     base = os.path.join(make_projects.BS, "ShapeData")
     res = resolve_mesh.Resolver()
     smp = bad = unknown = 0
-    for d in sorted(glob.glob(os.path.join(base, "UBE Male Auto - *"))):
+    for d in sorted(glob.glob(os.path.join(base, "UBE Auto - *"))):
         if flt not in d.lower():
             continue
         for nif in glob.glob(os.path.join(d, "*.nif")):

@@ -1,13 +1,15 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
-"""Step 1 of a UBE male project: the armor nif with the UBE male reference shapes (body / hands / feet) added.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
+"""Generate real UBE BodySlide projects for 3BA/CBBE outfits (step 1: nif with the UBE body added).
 
-add_refs(src, dst, parts, rename): copies the armor nif (all blocks kept by nifly), renames its old body shapes and
-adds each UBE reference shape with its skin, bones, weights, partitions and shader.
+add_ube_body(src, dst): copies the outfit nif (all blocks kept by nifly) and adds the UBE base body
+shape "BaseShape" from UBE SE 2.0 Release Body.nif with its skin, bones, weights, partitions and shader.
 """
 import ctypes
 import os
 
 from nifly_env import NifFile
+import ube_field
+
 
 
 def _copy_struct(buf):
@@ -16,27 +18,29 @@ def _copy_struct(buf):
     return new
 
 
-def add_refs(src, dst, parts, rename=None):
-    """Copy armor nif src -> dst, renaming shapes in `rename` {old: new} and adding the shape `part.shape` of each
-    reference part's nif under its own name."""
+def add_ube_body(src, dst, shape_name="BaseShape"):
+    return add_ube_refs(src, dst, [ube_field.parts()[0][2]])
+
+
+def add_ube_refs(src, dst, ref_nifs, rename=None):
+    """Copy outfit nif src -> dst, renaming shapes in `rename` {old: new} and adding the first shape of
+    each UBE reference nif (body / feet / hands) under its own name."""
     nif = NifFile(src)
     for old, newname in (rename or {}).items():
         sh = nif.shape_dict[old]
         sh.name = newname
         sh.write_properties()
-    files = {}
-    for p in parts:
-        if p.nif not in files:
-            files[p.nif] = NifFile(p.nif)
-        _copy_shape(files[p.nif], nif, p.shape)
+    for ref in ref_nifs:
+        _copy_shape(NifFile(ref), nif)
     nif.filepath = dst
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     nif.save()
     return dst
 
 
-def _copy_shape(ref, nif, shape_name):
-    b = ref.shape_dict[shape_name]
+def _copy_shape(ube, nif):
+    b = ube.shapes[0]
+    shape_name = b.name
     if shape_name in nif.shape_dict:
         raise ValueError(f"target already has a {shape_name} shape")
     new = nif.createShapeFromData(shape_name, b.verts, b.tris, b.uvs, b.normals,
@@ -44,10 +48,10 @@ def _copy_shape(ref, nif, shape_name):
     new.skin()
     new.set_global_to_skin(b.global_to_skin)
     for bone in b.bone_names:
-        node = ref.nodes.get(bone)
+        node = ube.nodes.get(bone)
         parent = node.parent.name if node is not None and node.parent is not None else None
         xf = node.transform if node is not None else None
-        new.add_bone(bone, xf, parent if parent and parent != ref.rootNode.name else None)
+        new.add_bone(bone, xf, parent if parent and parent != ube.rootNode.name else None)
     weights = b.bone_weights
     for bone in b.bone_names:
         new.set_skin_to_bone_xform(bone, b.get_shape_skin_to_bone(bone))

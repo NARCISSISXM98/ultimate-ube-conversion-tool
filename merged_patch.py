@@ -1,10 +1,10 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
 """One merged UBE patch for every outfit mod the Tailor patches: "UBE Tailor.esp" (then "UBE Tailor 2.esp", ...
 when a file would pass MAX_MASTERS masters or 2048 new records, the ESL limit).
 
 The file is rebuilt from the source plugins every time, so it always matches what is installed. Per outfit mod:
   * a UBE copy of each armor addon: race = UBE, body slot 32 also gets slot 53, model = the converted
-    meshes\\!UBEM mesh (male model, MOD2) once one exists (same rule as repoint_armas.py);
+    meshes\\!UBE mesh once one exists (same rule as repoint_armas.py);
   * an override of the armor that lists those copies first, so UBE races pick them.
 Every form id copied from a source plugin is renumbered to the merged file's master list.
 Which mods are in it, and the object ids of the copies (kept the same between rebuilds), live in
@@ -22,12 +22,12 @@ import tailor_core as tc
 import env
 from plugin_lib import enabled_plugins, plugin_locations, read_plugin, subrecords, zstr
 
-BASE = "UBE Male Tailor"
+BASE = "UBE Tailor"
 STATE = os.path.join(env.WORK, "tailor_patch.json") if env.WORK else None
 MAX_MASTERS = 250                      # the game allows 254 (ESL masters count too); keep a margin
 FIRST_ID, LAST_ID = 0x800, 0xFFF       # ESL object id range
 LOCALIZED = 0x80
-FILE_RX = re.compile(r"^UBE Male Tailor( \d+)?\.esp$", re.I)
+FILE_RX = re.compile(r"^UBE Tailor( \d+)?\.esp$", re.I)
 
 ARMA_FIDS = {b"NAM0", b"NAM1", b"NAM2", b"NAM3", b"SNDD", b"ONAM"}
 ARMO_FIDS = {b"EITM", b"YNAM", b"ZNAM", b"ETYP", b"BIDS", b"BAMT", b"RNAM", b"TNAM", b"MODL"}
@@ -177,18 +177,6 @@ def remap_sub(t, x, R, fids):
     return x
 
 
-def _converted_path(path, key, converted):
-    """The meshes\\!UBEM-relative path the armor addon should use, or None: the same path when it was converted,
-    or <path>_1.nif for a single-weight mesh (no _0/_1) whose UBE version BodySlide built with weights."""
-    if key in converted:
-        return path
-    if key.endswith(".nif") and not re.search(r"_[01]\.nif$", key):
-        k1 = key[:-4] + "_1.nif"
-        if k1 in converted:
-            return path[:-4] + "_1.nif"
-    return None
-
-
 # ---------------------------------------------------------------- records of one outfit mod
 def mod_records(e, index, new_i, ids, ui, target, extra, converted):
     """(armo bytes, arma bytes, armo count, arma count) for one source plugin."""
@@ -221,19 +209,17 @@ def mod_records(e, index, new_i, ids, ui, target, extra, converted):
                     elif t in (b"MO2T", b"MO3T", b"MO4T", b"MO5T"):
                         continue                        # texture hashes: optional, stale for a converted mesh, and
                                                         # in the old (form < 40) layout they crash a form-44 record
-                    elif t == b"MOD2":                  # the MALE model; the female one (MOD3) is left as it is
+                    elif t == b"MOD3":
                         path = zstr(x)
                         key = path.replace("/", "\\").lower()
-                        if not key.startswith(env.PREFIX_KEY):
-                            hit = _converted_path(path, key, converted)
-                            if hit:
-                                x = (env.MESH_PREFIX + "\\" + hit).encode("cp1252", "replace") + b"\0"
+                        if not key.startswith("!ube\\") and key in converted:
+                            x = ("!UBE\\" + path).encode("cp1252", "replace") + b"\0"
                     else:
                         x = remap_sub(t, x, R, ARMA_FIDS)
                     subs.append(tc._sub(t, x))
-                    subs_t.append((t, x))
+                    subs_t.append(t)
                 # additional races go before SNDD / ONAM: the ARMA field order the game, xEdit and Mutagen expect
-                tail = next((k for k, (tt, _x) in enumerate(subs_t) if tt in (b"SNDD", b"ONAM")), len(subs))
+                tail = next((k for k, tt in enumerate(subs_t) if tt in (b"SNDD", b"ONAM")), len(subs))
                 subs[tail:tail] = [tc._sub(b"MODL", struct.pack("<I", ui << 24 | r)) for r in extra]
                 done[a] = new_i << 24 | ids[f"{e['name'].lower()}|{a:06x}"]
                 arma_body += tc._rec(b"ARMA", done[a], fl, b"".join(subs))
@@ -293,7 +279,7 @@ def override_records():
 
 
 def foreign_overrides(patch, converted, log=print):
-    """Entries for one other UBE patch: its UBE armor addons whose male mesh is built as UBE (MOD2 -> !UBEM) or whose body
+    """Entries for one other UBE patch: its UBE armor addons whose mesh is built as UBE (MOD3 -> !UBE) or whose body
     piece clashes on slot 53 with the outfit's own slot-53 piece. Returns [dict(key, ms, name, data, flags, new,
     masters)] - masters = the plugins the record refers to (only those become masters of UBE Tailor.esp)."""
     found = [f for f in tc.foreign_armas() if f["patch"].lower() == patch.lower()]
@@ -305,13 +291,13 @@ def foreign_overrides(patch, converted, log=print):
         if src not in s53:
             s53[src] = tc.slot53_models(loc[src]) if src in loc else set()
         subs, changed = [], False
-        m2 = next((zstr(x) for t, x in subrecords(f["data"]) if t == b"MOD2"), "")
-        key = m2.replace("/", "\\").lower()
+        m3 = next((zstr(x) for t, x in subrecords(f["data"]) if t == b"MOD3"), "")
+        key = m3.replace("/", "\\").lower()
         for t, x in subrecords(f["data"]):
-            if t == b"MOD2" and not key.startswith(env.PREFIX_KEY) and _converted_path(m2, key, converted):
-                x = (env.MESH_PREFIX + "\\" + _converted_path(m2, key, converted)).encode("cp1252", "replace") + b"\0"
+            if t == b"MOD3" and not key.startswith("!ube\\") and key in converted:
+                x = ("!UBE\\" + m3).encode("cp1252", "replace") + b"\0"
                 changed = True
-            elif t in (b"BOD2", b"BODT") and key.replace(env.PREFIX_KEY, "", 1) in s53[src]:
+            elif t in (b"BOD2", b"BODT") and key.replace("!ube\\", "", 1) in s53[src]:
                 f0 = struct.unpack_from("<I", x)[0]
                 if f0 & 4 and f0 & 1 << 23:
                     x = struct.pack("<I", f0 & ~(1 << 23)) + x[4:]

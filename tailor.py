@@ -1,5 +1,5 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
-"""UBE Male Tailor (HIMBO -> UBE male), command line.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
+"""UBE Tailor, command line.
 
   python tailor.py setup <MO2 folder> [--profile NAME] [--output DIR]   pick the modpack (once)
   python tailor.py check                        what is installed / missing (UBE, references, PyNifly, ...)
@@ -7,9 +7,9 @@
   python tailor.py scan                         what is converted / pending, per mod
   python tailor.py new                          enabled plugins with armors that have no UBE patch yet
   python tailor.py convert [--filter T] [--limit N] [--workers N] [--redo]
+  python tailor.py stage1                       source bodies stage 1 (vanilla -> CBBE 3BA) knows
   python tailor.py qa [--filter T] [--preset NAME] [--workers N]
-  python tailor.py stage1                       the source bodies stage 1 knows (Convert: ... to HIMBO)
-  python tailor.py patch [--filter PLUGIN] [--dry]   rebuild "UBE Male Tailor.esp" (points at built meshes); with
+  python tailor.py patch [--filter PLUGIN] [--dry]   rebuild "UBE Tailor.esp" (points at built meshes); with
                                                      --filter also add the outfit mods matching it, converted or not
   python tailor.py doctor [--fix] [--deep]      health check: every known problem and its fix (see doctor.py)
   python tailor.py fix [--workers N] [--dry]    convert pieces left out of converted outfits and re-convert projects
@@ -44,7 +44,7 @@ def main():
     ap.add_argument("--filter")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--workers", type=int, default=6)
-    ap.add_argument("--preset", default=None, help="UBE MALE BodySlide preset to fit to and check against (saved)")
+    ap.add_argument("--preset", default=None, help="UBE BodySlide preset for the fit check (saved)")
     ap.add_argument("--redo", action="store_true")
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
@@ -92,7 +92,7 @@ def main():
             print(f"   {len(todo):5} outfits  {name}")
     elif a.cmd == "convert":
         sel = pick(tc.scan(), a.filter, ("pending", "built", "done") if a.redo else ("pending",))[:a.limit]
-        print(f"converting {len(sel)} pieces with {a.workers} workers, fitted to {a.preset}")
+        print(f"converting {len(sel)} pieces with {a.workers} workers")
 
         def on(i, total, base, name, err, lines):
             if err:
@@ -101,33 +101,19 @@ def main():
                 print(f"[{i}/{total}] {time.time() - t0:.0f}s {next((l for l in lines if l.startswith('== ')), name)}", flush=True)
             else:
                 print(base, flush=True)
-        if not a.preset:
-            print("Pick your UBE male preset first: python tailor.py presets --preset NAME")
-            return 1
-        try:
-            made, failed = tc.convert([i["base"] for i in sel], a.workers, on, preset=a.preset)
-        except tc.mp.NoPreset as e:
-            print(f"Not converted: {e}")
-            return 1
+        made, failed = tc.convert([i["base"] for i in sel], a.workers, on)
         print(f"done: {len(made)} ok, {len(failed)} failed, {time.time() - t0:.0f} s")
-        db = tc.load_db()
-        if any(db.get(n, {}).get("via", "") and not db[n]["via"].startswith("already") for n in made):
-            print(f"Next: BodySlide -> group '{tc.mp.HIMBO.group}' -> Preset {env.stage1_build_hint('himbo')} -> "
-                  "Build Morphs -> Batch Build (HIMBO versions)")
-        print(f"Next: BodySlide -> group '{tc.mp.GROUP}' -> Preset {env.build_preset_hint()} -> Build Morphs -> "
-              "Batch Build, then: python tailor.py patch")
     elif a.cmd == "stage1":
-        import stage_field
-        for fam in ("himbo",):
-            try:
-                srcs = stage_field.load_sources(fam, log=print)
-                print(f"{fam.upper()}: " + ", ".join(lb for lb, _d in srcs))
-            except Exception as e:
-                print(f"{fam.upper()}: not available ({e})")
+        import s1_field
+        try:
+            srcs = s1_field.load_sources("cbbe", log=print)
+            print("stage 1 (-> CBBE 3BA) source bodies: " + ", ".join(lb for lb, _d in srcs))
+        except Exception as e:
+            print(f"stage 1 not available: {e}")
     elif a.cmd == "qa":
         sel = pick(tc.scan(), a.filter, ("built", "done"))[:a.limit]
         if not a.preset:
-            print("Pick your UBE male preset first: python tailor.py presets --preset NAME")
+            print("Pick your UBE body preset first: python tailor.py presets --preset NAME")
             return 1
         print(f"checking the fit of {len(sel)} projects on {a.preset}")
 
@@ -152,7 +138,7 @@ def main():
             for fname, n_mods, n_armo, n_arma, n_m in res:
                 print(f"{fname}: {n_mods} mods, {n_armo} outfits, {n_arma} armor addons, {n_m} masters")
             if not merged_patch.place_in_load_order([r[0] for r in res]):
-                print("  <- MO2 is open: press F5, tick the UBE Male Tailor plugin(s) and keep them at the bottom")
+                print("  <- MO2 is open: press F5, tick the UBE Tailor plugin(s) and keep them at the bottom")
         print(tc.repoint(a.dry)[-1500:])
     elif a.cmd == "doctor":
         import doctor
@@ -181,21 +167,14 @@ def main():
         def on(i, total, base, name, err, lines):
             if err:
                 print(f"[{i}/{total}] {'skipped' if err.startswith('HEAD: ') else '!!'} {base}: {err}", flush=True)
-        if not a.preset:
-            print("Pick your UBE male preset first: python tailor.py presets --preset NAME")
-            return 1
-        try:
-            made, failed = tc.convert([i["base"] for i in lo + old], a.workers, on, preset=a.preset)
-        except tc.mp.NoPreset as e:
-            print(f"Not converted: {e}")
-            return 1
+        made, failed = tc.convert([i["base"] for i in lo + old], a.workers, on)
         print(f"converted {len(made)}, failed {len(failed)}, {time.time() - t0:.0f} s")
         if a.preset:
             res = tc.qa(made, a.preset, a.workers)
             print("fit:", dict(Counter(r["grade"] for r in res.values())),
                   "moving:", dict(Counter(r.get("motion") for r in res.values())))
         print(tc.repoint(False).strip().splitlines()[-1])
-        print(f"Next: BodySlide -> Preset {env.build_preset_hint()} -> Build Morphs -> Batch Build, then Scan in the Tailor.")
+        print("Next: Batch Build in BodySlide, then Scan in the Tailor.")
     return 0
 
 

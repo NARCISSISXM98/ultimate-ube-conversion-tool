@@ -1,6 +1,6 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
-"""UBE Male Tailor window: pick HIMBO armor, convert it to UBE male BodySlide projects, grade the fit, patch the
-plugins. Start it with "UBE Male Tailor.bat" or from MO2's executables. The final Batch Build is done
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
+"""UBE Tailor window: pick outfits, convert them to UBE BodySlide projects, grade the fit, patch the plugins.
+Start it with "UBE Tailor.bat" or from MO2's executables. The final Batch Build is done
 in BodySlide. On the first start it asks for the Mod Organizer 2 modpack and shows what is installed / missing.
 """
 import os
@@ -21,7 +21,6 @@ tc = None                     # tailor_core: imported once the modpack and PyNif
 ALL = "All"
 LEFT_OUT = "Left out of a converted outfit"
 OUTDATED = "Made with an older Tailor"
-
 # palette (dark teal + gold, matching the icon)
 BG, PANEL, FIELD, HOVER = "#0b0b0b", "#161616", "#000000", "#262626"
 FG, MUTED, ACCENT, ACCENT2, GOLD, SEL = "#f0f0f0", "#a3a3a3", "#d0d0d0", "#ffffff", "#ffd166", "#333333"
@@ -82,7 +81,7 @@ class App:
     def __init__(self, root):
         self.root = root
         _pl = {'male_vanilla': 'vanilla / SOS / SAM -> HIMBO -> UBE male', 'male_himbo': 'HIMBO -> UBE male', 'female_vanilla': 'vanilla -> CBBE 3BA -> UBE female', 'female_cbbe': 'CBBE / 3BA -> UBE female'}.get(os.environ.get("UBE_AIO_PIPELINE", ""))
-        root.title("Ultimate UBE Conversion Tool - male" + (f"  -  {_pl}" if _pl else ""))   # pipeline picked in the UBE AIO Loader
+        root.title("Ultimate UBE Conversion Tool - female" + (f"  -  {_pl}" if _pl else ""))   # pipeline picked in the UBE AIO Loader
         root.geometry("1200x800")
         root.minsize(980, 620)
         self.items, self.db, self.checked = [], {}, set()
@@ -226,8 +225,8 @@ class App:
                         if env.preset() in presets:
                             self.preset.set(env.preset())
                         else:
-                            self.say("Next: pick your UBE male preset (top right) - the one your male UBE body is "
-                                     "built with. Converting fits the armor to it, and the fit check uses it.")
+                            self.say("Next: pick your UBE body preset (top right) - the one you build your UBE body "
+                                     "with in BodySlide. The fit check uses it.")
                     self.populate()
                 elif kind == "ask":
                     self.ask_new(val)
@@ -258,8 +257,6 @@ class App:
         def work():
             try:
                 fn()
-            except tc.mp.NoPreset as e:              # no male body to fit to: say why and how to fix it
-                self.say(f"Not converted: {e}")
             except Exception as e:
                 self.say(f"Error: {e!r}")
             self.q.put(("done", None))
@@ -269,30 +266,16 @@ class App:
         self.stop_flag = True
         self.say("Stopping...")
 
-    def female(self):
-        return False                 # female outfits: UBE Tailor (the AIO fork) does vanilla -> CBBE -> UBE
-
-    def states(self):
-        return tc.STATES
-
     def rescan(self):
         items = tc.scan()
         db = tc.load_db()
         self.q.put(("scan", (items, db, tc.list_presets())))
         return items
 
-    def counts(self, items):
+    @staticmethod
+    def counts(items):
         c = Counter(i["state"] for i in items)
-        return ", ".join(f"{self.states()[k]} {v}" for k, v in c.items())
-
-    def base_text(self, it):
-        via = it.get("via") or ""
-        t = tc.HIMBO_STATES.get(it.get("himbo", ""), "")
-        if it.get("himbo") == "made" and via:
-            t = f"HIMBO made here (from {via})"
-        elif it.get("himbo") == "mod":
-            t = "HIMBO (its mod)"
-        return t
+        return ", ".join(f"{tc.STATES[k]} {v}" for k, v in c.items())
 
     # ------------------------------------------------------------ list
     def of_kind(self):
@@ -303,12 +286,21 @@ class App:
     def visible(self):
         text = self.text.get().lower()
         st = self.state.get()
-        if self.female() and st in (LEFT_OUT, OUTDATED):
-            st = ALL
         pool = tc.left_out(self.items) if st == LEFT_OUT else tc.outdated(self.items) if st == OUTDATED else self.of_kind()
         return [i for i in pool
-                if (st in (ALL, LEFT_OUT, OUTDATED) or self.states()[i["state"]] == st)
+                if (st in (ALL, LEFT_OUT, OUTDATED) or tc.STATES[i["state"]] == st)
                 and (text in i["base"].lower() or text in i["plugin"].lower())]
+
+    def base_text(self, it):
+        """Stage 1 column: the outfit's CBBE BodySlide came with its mod, was made here (from which body), or will be."""
+        via = it.get("via") or ""
+        if it.get("cbbe") == "mod":
+            return tc.CBBE_STATES["mod"]
+        if it.get("cbbe") == "made":
+            return f"CBBE made here (from {via})" if via else tc.CBBE_STATES["made"]
+        if via.startswith("already"):
+            return "already CBBE-shaped"
+        return tc.CBBE_STATES[""] if it["state"] == "pending" else ""
 
     def grade_text(self, it):
         qa = self.db.get(it["set"], {}).get("qa")
@@ -339,7 +331,7 @@ class App:
                 g, grade = self.grade_text(it)
                 tags = tuple(t for t in (grade, "odd" if k % 2 else None) if t)
                 self.tree.insert(pid, "end", iid=it["base"].lower(), text=it["base"], tags=tags,
-                                 values=("☑" if it["base"].lower() in self.checked else "☐", self.states()[it["state"]],
+                                 values=("☑" if it["base"].lower() in self.checked else "☐", tc.STATES[it["state"]],
                                          self.base_text(it), g,
                                          ", ".join(map(str, it["slots"]))))
         kind = self.of_kind()
@@ -379,12 +371,10 @@ class App:
             self.say("Scanning the mod list...")
             items = self.rescan()
             self.say(f"Found {len(items)} pieces: {self.counts(items)}")
-            if self.female():
-                return
             lo, old = tc.left_out(items), tc.outdated(items)
             if lo:
                 outfits = sorted({os.path.dirname(i["base"]) for i in lo})
-                self.say(f"Next: {len(lo)} piece(s) of {len(outfits)} outfit(s) you converted are still HIMBO and will not "
+                self.say(f"Next: {len(lo)} piece(s) of {len(outfits)} outfit(s) you converted are still 3BA and will not "
                          f"fit the UBE body (State: '{LEFT_OUT}').")
             if old:
                 self.say(f"Next: {len(old)} piece(s) were converted with an older version of the tool "
@@ -478,15 +468,10 @@ class App:
         self.convert_items(sel, self.preset.get())
 
     def convert_items(self, sel, preset):
-        if not preset:
-            messagebox.showinfo("Ultimate UBE Conversion Tool", "Pick your UBE male preset first (top right). UBE's base shape is "
-                                                   "not male: the male body comes from your preset, so the armor is "
-                                                   "fitted to it.")
-            return
         if tc.running("SkyrimSE.exe"):
             messagebox.showwarning("Ultimate UBE Conversion Tool", "The game is running. Close it first.")
             return
-        mates = tc.outfit_mates(sel, self.items)     # never leave half an outfit on HIMBO
+        mates = tc.outfit_mates(sel, self.items)     # never leave half an outfit in 3BA
         sel = sel + mates
 
         def work():
@@ -503,24 +488,22 @@ class App:
                 elif name is None:
                     self.say("   " + base)
                 self.q.put(("prog", (i, total, f"Converting {i}/{total}   {(time.time() - t0) / max(i, 1):.1f} s per piece")))
-            made, failed = tc.convert([i["base"] for i in sel], self.workers.get(), on, lambda: self.stop_flag,
-                                      preset=preset)
+            made, failed = tc.convert([i["base"] for i in sel], self.workers.get(), on, lambda: self.stop_flag)
             self.say(f"Converted {len(made)}, failed {len(failed)}  ({time.time() - t0:.0f} s)")
             db = tc.load_db()
-            s1 = [n for n in made if db.get(n, {}).get("via") and not db.get(n, {}).get("via", "").startswith("already")]
-            if s1:
-                self.say(f"   {len(s1)} of them had no HIMBO BodySlide project: a HIMBO one was made first "
-                         f"(group '{tc.mp.HIMBO.group}'), then converted to UBE from it.")
+            s1n = [n for n in made if db.get(n, {}).get("via") and not db[n]["via"].startswith("already")]
+            if s1n:
+                self.say(f"   {len(s1n)} of them had no CBBE / 3BA BodySlide project: a CBBE 3BA one was made first "
+                         f"(group '{tc.s1.CBBE.group}'), then converted to UBE from it.")
             if made and preset and not self.stop_flag:
                 self._qa(made, preset)
             if made and not self.stop_flag:
                 self.say(tc.repoint(False).strip().splitlines()[-1])
-                if s1:
-                    self.say(f"Next: open BodySlide from MO2 -> group '{tc.mp.HIMBO.group}' -> Preset "
-                             f"{env.stage1_build_hint('himbo')} -> tick Build Morphs -> Batch Build (the HIMBO versions, "
-                             "for HIMBO NPCs). Then the UBE build below.")
-                self.say(f"Next: open BodySlide from MO2 -> group '{tc.mp.GROUP}' -> Preset {env.build_preset_hint()} -> "
-                         "tick Build Morphs -> Batch Build."
+                if s1n:
+                    self.say(f"Next: open BodySlide from MO2 -> group '{tc.s1.CBBE.group}' -> Preset "
+                             f"{env.stage1_build_hint()} -> tick Build Morphs -> Batch Build (the CBBE versions, for "
+                             "CBBE NPCs). Then the UBE build below.")
+                self.say("Next: open BodySlide from MO2 -> group 'UBE Auto Conversions' -> pick your preset -> Batch Build."
                          " Then press Scan here: the patch switches each piece to its UBE mesh once it is built.")
             self.rescan()
         self.run(work)
@@ -532,7 +515,7 @@ class App:
             return
         preset = self.preset.get()
         if not preset:
-            messagebox.showinfo("Ultimate UBE Conversion Tool", "Pick your UBE male preset first (top right).")
+            messagebox.showinfo("Ultimate UBE Conversion Tool", "Pick your UBE body preset first (top right).")
             return
 
         def work():
@@ -635,13 +618,13 @@ class WelcomeWindow:
 
     STEPS = (
         ("Pick your modpack", "Choose your Mod Organizer 2 folder. The tool reads everything else from MO2."),
-        ("Check what you need", "The tool shows what is installed and what is missing (UBE 2.0 with its male "
-                                "sets, HIMBO, a UBE male preset, BodySlide). 'Download' only opens the official page."),
-        ("Pick armor and convert", "Tick armor and press 'Convert selected'. Armor with no HIMBO BodySlide gets one "
-                                   "first (from vanilla, SOS or SAM), then everything goes on to UBE. Whole outfits "
-                                   "are converted together, and each piece gets a fit grade (A is best)."),
-        ("Build in BodySlide", "Group 'HIMBO Auto Conversions' (HIMBO preset) for the new HIMBO versions, then group "
-                               "'UBE Male Auto Conversions' (UBE preset). Tick 'Build Morphs', Batch Build each."),
+        ("Check what you need", "The tool shows what is installed and what is missing (UBE 2.0, its Conversion "
+                                "references, CBBE 3BA, BodySlide). 'Download' only opens the official page."),
+        ("Pick outfits and convert", "Tick outfits and press 'Convert selected'. An outfit with no CBBE / 3BA "
+                                     "BodySlide (made for vanilla) gets a CBBE 3BA one first, then everything goes on "
+                                     "to UBE. Whole outfits are converted together; each piece gets a fit grade."),
+        ("Build in BodySlide", "Group 'CBBE Auto Conversions' (3BA preset) for the new CBBE versions, then group "
+                               "'UBE Auto Conversions' (UBE preset). Tick 'Build Morphs', Batch Build each."),
         ("Scan, then play", "Back in the tool press Scan: the patch switches every built piece to its UBE "
                             "mesh. Close the tool and play."),
     )
@@ -662,10 +645,10 @@ class WelcomeWindow:
         tk.Label(names, text=f"{env.AUTHOR}   ·   version {env.VERSION}", bg=BG, fg=GOLD,
                  font=("Segoe UI Semibold", 11)).pack(anchor="w")
         tk.Label(win, bg=BG, fg=FG, font=("Segoe UI", 11), wraplength=620, justify="left", anchor="w",
-                 text="Your male armor - HIMBO, vanilla, SOS or SAM - made for UBE 2.0's male body. Armor without "
-                      "a HIMBO BodySlide gets a real HIMBO project first, then the tool turns it into a UBE "
-                      "project fitted to your UBE male preset, plus one small plugin, so male UBE characters wear it "
-                      "without the body poking through. Female outfits go through UBE Tailor (vanilla -> CBBE -> UBE).").pack(fill="x", pady=(14, 10))
+                 text="Your outfits - 3BA, CBBE or vanilla - made for the UBE 2.0 body. An outfit without a CBBE "
+                      "BodySlide gets a real CBBE 3BA project first; then the tool turns it into a real UBE "
+                      "BodySlide project - shape, sliders and bone weights from UBE - plus one small plugin, so "
+                      "UBE characters can wear it without the body poking through.").pack(fill="x", pady=(14, 10))
         tk.Label(win, text="Where we go, step by step", bg=BG, fg=GOLD, font=FONT_B, anchor="w").pack(fill="x")
         for n, (title, text) in enumerate(self.STEPS, 1):
             row = tk.Frame(win, bg=PANEL, padx=12, pady=8)
@@ -923,7 +906,7 @@ def set_icon(root):
     here = os.path.dirname(os.path.abspath(__file__))
     try:
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("UBEMaleTailor")   # own taskbar icon, not Python's
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("UBETailor")   # own taskbar icon, not Python's
     except Exception:
         pass
     custom = os.path.isfile(os.path.join(here, "tailor_icon_custom.png"))

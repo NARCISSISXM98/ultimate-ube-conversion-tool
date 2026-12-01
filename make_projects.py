@@ -1,28 +1,20 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
-"""Create real UBE BodySlide projects for HIMBO armor, built on UBE's MALE body sets.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
+"""Create real UBE BodySlide projects for 3BA/CBBE outfits (what Outfit Studio "conversion" does, automated).
 
 usage:
   python make_projects.py <mesh path without _0/_1.nif> ...        game mesh (loose or BSA) as source
-  python make_projects.py --proj "<HIMBO BodySlide SliderSet name>"  a HIMBO project's zero-slider source nif
+  python make_projects.py --proj "<3BA SliderSet name>" ...          a 3BA BodySlide project's clean source nif
 
-Per armor:
-  * the armor's own (HIMBO) body shapes are found by their male skin texture; for each body part they covered the
-    matching UBE male reference shape is added (body, hands, feet)
-  * every armor shape (incl. SMP collision bodies) is carried from HIMBO onto UBE (ube_field: HIMBO fitted onto the
-    UBE male body at the user's preset, expressed on UBE's base shape), so the armor sits on the MALE body once
-    BodySlide applies the preset - UBE's zero-slider base is female-shaped, so it is never used as "the body"
-  * all UBE male body/hands/feet sliders (UBE's and e.g. [LDD] Male Shape Shifters) are transferred to the armor
-  * anti-clip against the user's UBE male preset at weight 0 AND 100: body and armor both get the preset's sliders,
-    and every armor point that ends up inside the body is pushed out (linings that sit deep inside stay)
-  * UBE bone weights, HDT-SMP safety, morph files (BODYTRI) as in UBE Tailor
-  * a hidden zap removes the old HIMBO body shapes and the parts of the UBE body the author had cut away
-  * the project builds to meshes\\!UBEM\\<the armor's own path>; UBE Male Tailor.esp points the male model (MOD2) of
-    the UBE races' armor addons at it
-  * files go to <output mod>\\CalienteTools\\BodySlide (env.OUT_MOD), group "UBE Male Auto Conversions"
+Per outfit:
+  * old body shapes (3BA/CBBE body, feet, hands) are found by texture; for each body part they covered
+    the matching UBE base shape is added: body -> BaseShape, feet -> Feet, hands -> Hands
+  * every outfit shape (incl. SMP collision bodies) is conformed to the UBE base shape (ube_field "b")
+  * all UBE body/feet/hands sliders are transferred to the outfit shapes (k-nearest, IDW)
+  * a hidden zap removes the old body shapes and the parts of the UBE shapes the author had cut away
+  * files go to <output mod>\\CalienteTools\\BodySlide (env.OUT_MOD), group "UBE Auto Conversions"
 """
 import os
 import re
-import shutil
 import struct
 import sys
 import xml.etree.ElementTree as ET
@@ -34,137 +26,49 @@ import numpy as np
 import bodytri
 import smp_check
 import ube_field
-import ube_weights
 from nif_patch import SseNif
 import env
-from nifly_env import NifFile, knn
+from nifly_env import NifFile, knn, read_osd
 from resolve_mesh import Resolver
-from ube_project import add_refs
+from ube_project import add_ube_refs
+import ube_weights
 
 MOD = env.OUT_MOD                          # the output mod: projects, the merged patch
 BS = os.path.join(MOD, "CalienteTools", "BodySlide") if MOD else None
-GROUP = "UBE Male Auto Conversions"
-SET_PREFIX = "UBE Male Auto - "
-# male skin: HIMBO (and vanilla / SOS / SAM) bodies use the textures in actors\character\male (malebody_1, ...)
-BODY_RX = re.compile(r"actors[\\/]character[\\/](male|himbo|sos|sam)[\\/]", re.I)
-ZAP = "UBEMAuto_HideBody"
+GROUP = "UBE Auto Conversions"
+BODY_RX = re.compile(r"actors[\\/]character[\\/]female[\\/]female(body|hands|feet)", re.I)
+ZAP = "UBEAuto_HideBody"
 WORK = os.path.join(env.WORK, "src") if env.WORK else None   # copies of the source meshes
 K = 8
-UNKNOWN = object()    # a reference body's skin transform that could not be read: armor is then read as before (raw)
-NECK_HALF_W = 8.0   # half width of the neck column that is never zapped (the throat under the jaw is ~4 wide)
-
-
-def neck_column(verts, neck_z):
-    """Mask of body vertices in the neck column above the shoulders: the body must always reach the head seam,
-    or the throat under the jaw shows a hole (the source body's neck is shaped differently, so a surface-distance
-    zap wrongly takes it away)."""
-    v = np.asarray(verts)
-    return (v[:, 2] >= neck_z) & (np.abs(v[:, 0]) <= NECK_HALF_W)
 OSD_MAGIC = b"\x00DSO"   # BodySlide writes the uint32 'OSD\0' little-endian
-# anti-clip at the preset: keep armor >= PRESET_GAP outside the body; armor deeper than CLIP_BAND inside the body
-# (at the preset, weight 0) is meant to be there - a lining the body hides - and stays
-PRESET_GAP, CLIP_BAND = 0.2, 1.5
-PRESET_ROUNDS = 2
-ZAP_SURFACE = 0.5   # hands/feet: hide UBE verts farther than this from the old part's surface
-BODY_ZAP = 1.2      # body: the same, a little looser (the old torso is matched less exactly than hands / feet)
+HEEL = "HiHeelz_CBBE"
+MIN_GAP, CLIP_BAND = 0.1, 1.5   # anti-clip: keep outfits >= MIN_GAP outside UBE; ignore deeper than CLIP_BAND
+ZAP_SURFACE = 0.5   # feet/hands: hide UBE verts farther than this from the old part's surface
 HEAD_SLOTS = {30, 31, 41, 42, 43, 130, 131, 141, 142, 143}   # always head pieces: never converted
 # 44 face, 45 neck, 47 back, 55 face (alt): many mods put body pieces here too (chest plates, pauldrons, leg
 # armor, loincloths), so these are judged by the mesh: only a piece that stays above the neck is skipped.
-NECK_Z = 108.0      # the male skeleton is a little taller than the female one
+NECK_Z = 105.0
 # Version of the conversion method. RAISE IT whenever a change here (or in ube_field / ube_weights / nif_patch)
-# changes what a converted project looks like: projects made with an older version are listed as outdated.
-#   1 = 2026-11-27: first HIMBO -> UBE male version
-#   2 = 2026-11-28: armor without a HIMBO BodySlide project is moved onto HIMBO first (stage 1), then onto UBE;
-#       before, its vanilla / SAM body was read as if it were HIMBO's
-#   3 = 2026-11-28: stage 1 follows the HIMBO refit guide: skin transforms read (no floating meshes), _0 mesh as
-#       source, pre-fit push out of the source body, Dress / Cloak refit references for robes and cloaks
-#   4 = 2026-11-29: stage 1 reads the armor's ORIGINAL mesh (never one BodySlide built over it) and HIMBO's own
-#       'Convert: Vanilla to HIMBO' reference (its lower-case 'sourcefile' templates were never read before)
-METHOD = 4
-FEMALE_BODY_RX = re.compile(r"actors[\\/]character[\\/](female|cbbe|3ba|uunp|bhunp)[\\/]", re.I)
-
-
-class Target:
-    """What a project is built on and where it goes. UBE = the UBE male body (stage 2, the converter's main job);
-    HIMBO / CBBE = stage 1: armor made for another body (vanilla, SOS, SAM) gets a real HIMBO (CBBE) BodySlide
-    project first, which builds to the armor's own mesh path, and is then converted to UBE from that project."""
-
-    def __init__(self, family, group, set_prefix, mesh_prefix, zap, body_rx, neck_z, need_preset):
-        self.family, self.group, self.set_prefix, self.mesh_prefix = family, group, set_prefix, mesh_prefix
-        self.zap, self.body_rx, self.neck_z, self.need_preset = zap, body_rx, neck_z, need_preset
-
-
-UBE = Target("ube", GROUP, SET_PREFIX, env.MESH_PREFIX, ZAP, BODY_RX, NECK_Z, True)
-HIMBO = Target("himbo", "HIMBO Auto Conversions", "HIMBO Auto - ", "", "HIMBOAuto_HideBody", BODY_RX, NECK_Z, False)
-CBBE = Target("cbbe", "CBBE Auto Conversions", "CBBE Auto - ", "", "CBBEAuto_HideBody", FEMALE_BODY_RX, 102.0,
-              False)
-TARGETS = {"ube": UBE, "himbo": HIMBO, "cbbe": CBBE}
-
-
-def stage_label(family):
-    return f"already {family.upper()}-shaped"
+# changes what a converted project looks like: the Tailor then lists every project made with an older version
+# as outdated and offers to re-convert it, so improvements reach the outfits converted before them.
+#   1 = 2026-11-11: anti-clip push-out, UBE bone weights, SMP-safe bones, head pieces judged by the mesh
+#   2 = 2026-11-12: no old 3BA BODYTRI in projects, SMP safety net after the weight copy, flat feet for
+#       heel-posed stockings / pantyhose (pieces without the feet slot)
+#   3 = 2026-11-28: outfits without a CBBE / 3BA BodySlide project (made for the vanilla body) get a CBBE 3BA
+#       project first (stage 1, s1_projects), then go on to UBE from it; before, their vanilla body was read as 3BA
+#   4 = 2026-11-28: stage 1 follows the HIMBO / CBBE refit guides (skin transforms, _0 source mesh, pre-fit push,
+#       Curtain references for skirts / capes); outfits that came with a CBBE / 3BA project are unchanged
+#   5 = 2026-11-29: stage 1 reads the outfit's ORIGINAL mesh (never the CBBE version BodySlide built over it);
+#       reference templates read whatever the letter case of their attributes
+METHOD = 5
 
 
 class HeadPiece(Exception):
     """The mesh sits on the head only (helmet, mask, hair): it needs no UBE version."""
 
 
-class OldrimMesh(Exception):
-    """The mod ships the mesh in the old Skyrim LE format, which this converter (and often SE itself) cannot use."""
-
-
-class NativeUbe(Exception):
-    """The mesh already carries the UBE body: nothing to convert."""
-
-
-class NoPreset(Exception):
-    """No UBE male preset picked: UBE's zero-slider base is female-shaped, so there is no male body to fit to."""
-
-
-class PresetProblem(NoPreset):
-    """The preset cannot give the male body: it uses sliders UBE's male sets do not have, or it moves nothing."""
-
-
-MIN_PRESET_MOVE = 0.5      # a male preset moves UBE's base body by several units; less than this is no male body
-
-
-def check_preset(refs, pv):
-    """Can this preset give a male body to fit to? Raises PresetProblem when it cannot; returns notes (strings)
-    for things that do not stop a conversion. Two failures seen in practice:
-      * the preset sets [LDD] Male Shape Shifters sliders that the UBE male projects do not have (the .osd was never
-        imported, or a UBE update replaced the projects): the sliders do nothing and the armor would be fitted to
-        UBE's female base shape - and graded against it, so the grade looks fine;
-      * the preset hardly moves UBE's base body (e.g. Zeroed Sliders picked in the converter)."""
-    known = {name for r in refs for name in r.sliders}
-    used = [n for n, vals in pv.items() if any(float(v or 0) for v in vals.values())]
-    missing = sorted(n for n in used if n not in known)
-    ldd = [n for n in missing if n.lower().startswith("[ldd]")]
-    if ldd:
-        raise PresetProblem(
-            f"the preset uses {len(ldd)} [LDD] Male Shape Shifters slider(s) that UBE's male body does not have "
-            f"({', '.join(ldd[:3])}). Import '[LDD] UBE 2.0 Male Shape Shifters.osd' into the projects "
-            "'UBE SE 2.0 Release Body Male', '... Hands Male' and '... Feet Male' in Outfit Studio (Slider > Import > "
-            "Import OSD, Merge Sliders, Save Project), then convert again. Converting now would fit the armor to "
-            "UBE's female base shape.")
-    body = next((r for r in refs if r.key == "body"), None)
-    if body is not None:
-        moved = max(float(np.linalg.norm(ube_field.at_preset(body, pv, size) - body.verts, axis=1).max())
-                    for size in ("small", "big"))
-        if moved < MIN_PRESET_MOVE:
-            raise PresetProblem(
-                f"the preset barely changes UBE's base body (at most {moved:.2f} units), and that base is "
-                "female-shaped - there is no male body to fit to. Pick your UBE male preset here (e.g. 'UBE Male - "
-                "Graves'); '-Zeroed Sliders-' is only for BodySlide's Batch Build.")
-    notes = []
-    if missing:
-        notes.append(f"Note: the preset sets {len(missing)} slider(s) UBE's male body / hands / feet do not have "
-                     f"({', '.join(missing[:3])}{'...' if len(missing) > 3 else ''}) - ignored for the fit "
-                     "(e.g. sliders of UBE's separate SOS set).")
-    return notes
-
-
 def smp_falling(nif_path, resolver):
-    """{(shape, bone)} that the armor's HDT-SMP XML would let fall (empty: no SMP / XML not found / none)."""
+    """{(shape, bone)} that the outfit's HDT-SMP XML would let fall (empty: no SMP / XML not found / none)."""
     try:
         r = smp_check.check_nif(nif_path, resolver)
     except Exception:
@@ -172,24 +76,43 @@ def smp_falling(nif_path, resolver):
     return set(r[1]) if r and r[1] else set()
 
 
-def lowest_point(nif_path, rxf=UNKNOWN):
-    """Lowest z of all shapes of a nif, in the reference body's space (rxf; raw skin space when unknown)."""
+class OldrimMesh(Exception):
+    """The mod ships the mesh in the old Skyrim LE format, which this converter (and often SE itself) cannot use."""
+
+
+def lowest_point(nif_path):
+    """Lowest z of all shapes of a nif, in the nif's global space."""
     n = SseNif(nif_path)
-    try:
-        xfs = {s.name: skin_xf(s) for s in NifFile(nif_path).shapes}
-    except Exception:
-        xfs = {}
     zs = []
     for s in n.shapes:
         p = n.positions(s)
         if len(p):
-            zs.append(float((to_ref(p, xfs.get(s["name"]), rxf) if s["skinned"] else n.to_global(s, p))[:, 2].min()))
+            zs.append(float((p if s["skinned"] else n.to_global(s, p))[:, 2].min()))
     return min(zs) if zs else None
 
 
+class Ref:
+    """One UBE base part (body / feet / hands) with its BodySlide sliders."""
+
+    def __init__(self, key, partition, nif, osd, osp):
+        self.key, self.partition, self.nif = key, partition, nif
+        self.folder = os.path.basename(os.path.dirname(nif))
+        s = NifFile(nif).shapes[0]
+        self.shape = s.name
+        self.verts = np.array(s.verts, dtype=np.float64)
+        self.tris = np.array(s.tris, dtype=np.int64)
+        root = ET.parse(osp).getroot()
+        ss = next((s for s in root.iter("SliderSet") if (s.findtext("DataFolder") or "").strip() == self.folder),
+                  root.find("SliderSet"))
+        self.sliders = OrderedDict()
+        for sl in ss.findall("Slider"):
+            d = sl.find("Data")
+            self.sliders[sl.get("name")] = (dict(sl.attrib), d.get("name") if d is not None else None)
+        self.osd = read_osd(osd, len(self.verts))
+
+
 def load_refs():
-    """[body_refs.Part] of UBE's male body / hands / feet."""
-    return ube_field.parts()
+    return [Ref(*p) for p in ube_field.parts()]
 
 
 def write_osd(path, entries):
@@ -205,21 +128,6 @@ def write_osd(path, entries):
 
 def safe(s):
     return re.sub(r"[^A-Za-z0-9 _\-\[\]\(\)\.]", "_", s)
-
-
-def set_name_of(base, target=None):
-    return (target or UBE).set_prefix + base.replace("/", "\\").replace("\\", " - ")
-
-
-def osp_path(base, target=None):
-    """Where the project of a mesh base is written (exists once it was converted)."""
-    return os.path.join(BS, "SliderSets", safe(set_name_of(base, target)) + ".osp")
-
-
-def shape_nif(base, target=None):
-    """The project's source nif (the armor on the target body at zero sliders)."""
-    sn = set_name_of(base, target)
-    return os.path.join(BS, "ShapeData", safe(sn), safe(os.path.basename(base.replace("\\", "/"))) + ".nif")
 
 
 # ------------------------------------------------------------------ inputs
@@ -241,484 +149,59 @@ def find_project(set_name):
                 out = ss.findtext("OutputPath").strip().replace("/", "\\")
                 if out.lower().startswith("meshes\\"):
                     out = out[7:]
-                return src, out.rstrip("\\") + "\\" + ss.findtext("OutputFile").strip()
+                return src, os.path.join(out, ss.findtext("OutputFile").strip())
     raise KeyError(f"BodySlide project not found: {set_name}")
 
 
-# ------------------------------------------------------------------ preset (the male body the user really builds)
-def slider_value(attrs, pv, size):
-    """Slider value 0..100 at the preset (BodySlide's own default when the preset does not set it), inverted
-    sliders turned around the way BodySlide applies them."""
-    v = pv.get(attrs.get("name"), {}).get(size, float(attrs.get(size, 0) or 0))
-    return 100 - v if attrs.get("invert") == "true" else v
-
-
-def surface(verts_list, tris_list):
-    SV, SF, off = [], [], 0
-    for v, f in zip(verts_list, tris_list):
-        SV.append(v); SF.append(f + off); off += len(v)
-    SV, SF = np.vstack(SV), np.vstack(SF)
-    FN = np.cross(SV[SF[:, 1]] - SV[SF[:, 0]], SV[SF[:, 2]] - SV[SF[:, 0]])
-    FN /= np.linalg.norm(FN, axis=1, keepdims=True) + 1e-12
-    return SV, SF, FN
-
-
-def body_surface(refs, pv, w):
-    """UBE male body + hands + feet at the preset (weight w: 0 = small, 1 = big) as one surface with face normals."""
-    size = "big" if w else "small"
-    return surface([ube_field.at_preset(r, pv, size) for r in refs], [r.tris for r in refs])
-
-
-def preset_values(name):
-    """{slider: {small: v, big: v}} of a BodySlide preset."""
-    if not name:
-        raise NoPreset("pick your UBE male preset first (the male body comes from it)")
-    for d in env.bodyslide_dirs("SliderPresets"):
-        for fn in os.listdir(d):
-            if not fn.lower().endswith(".xml"):
-                continue
-            try:
-                root = ET.parse(os.path.join(d, fn)).getroot()
-            except ET.ParseError:
-                continue
-            for p in root.iter("Preset"):
-                if p.get("name") == name:
-                    pv = {}
-                    for s in p.iter("SetSlider"):
-                        pv.setdefault(s.get("name"), {})[s.get("size")] = float(s.get("value"))
-                    return pv
-    raise KeyError(f"BodySlide preset not found: {name}")
-
-
 # ------------------------------------------------------------------ anti-clip
-def signed_depth(P, V, F, FN):
-    """(signed distance to the surface (negative = inside), closest-face normal, side clear) per point."""
+def push_out(P, V, F, FN, gap=MIN_GAP, band=CLIP_BAND, k=8):
+    """Displacement that moves outfit points lying inside (or closer than `gap` to) the UBE surface out to `gap`,
+    spread to neighbours so no creases form. Points deeper than `band` are left alone (meant to be inside)."""
     tri, bary, dist = ube_field.project(P, V, F)
     q = ube_field.interp(V, F, tri, bary)
     n = FN[tri]
     dot = ((P - q) * n).sum(1)
+    sd = np.sign(dot) * dist
     clear = (np.abs(dot) >= 0.6 * dist) | (dist < 0.02)   # near openings (neck, wrists, ankles) the side is unclear
-    return np.sign(dot) * dist, n, clear
-
-
-def push_out(P, V, F, FN, gap=PRESET_GAP, k=8, lining=None):
-    """Displacement that moves armor points lying inside (or closer than `gap` to) the body surface out to `gap`,
-    spread to neighbours so no creases form. Points flagged in `lining` are left alone."""
-    sd, n, clear = signed_depth(P, V, F, FN)
-    skip = lining if lining is not None else np.zeros(len(P), dtype=bool)
-    need = np.where((sd < gap) & ~skip & clear, gap - sd, 0.0)
+    need = np.where((sd < gap) & (sd > -band) & clear, gap - sd, 0.0)
     if not need.any():
         return np.zeros_like(P)
     _d, I = knn(P, P, min(k, len(P)))
     push = np.maximum(need, need[I].mean(1))
-    push[skip] = 0.0
+    push[sd <= -band] = 0.0
     return n * push[:, None]
 
 
-def at_preset(C, n, transfers, sliders, pv, size):
-    """Armor shape `n` (base positions C) with the preset's slider values applied."""
-    P = C.copy()
-    for name, per_shape in transfers.items():
-        D = per_shape.get(n)
-        if D is not None:
-            val = slider_value(sliders[name], pv, size)
-            if val:
-                P += val / 100.0 * D
-    return P
+_CBBE = []
 
 
-def preset_push(conformed, transfers, sliders, surfaces, pv, gap=PRESET_GAP):
-    """{shape: displacement} that keeps every armor shape outside the male body AT THE PRESET, for both weights.
-    Linings are judged once, at weight 0: deeper than CLIP_BAND inside there means meant to be inside; any other
-    point is pushed out however deep a weight made it sink. The push found at the preset is applied to the base
-    shape: BodySlide adds the same slider diffs on top of it, so the built armor keeps the gap. Of the two weights
-    the larger push wins."""
-    out = {}
-    for n, C in conformed.items():
-        sd0, _n0, clear0 = signed_depth(at_preset(C, n, transfers, sliders, pv, "small"), *surfaces[0])
-        lining = (sd0 <= -CLIP_BAND) & clear0
-        best = np.zeros_like(C)
-        for w, (SV, SF, SN) in surfaces.items():
-            P = at_preset(C, n, transfers, sliders, pv, "big" if w else "small")
-            p = push_out(P, SV, SF, SN, gap=gap, lining=lining)
-            bigger = (p ** 2).sum(1) > (best ** 2).sum(1)
-            best[bigger] = p[bigger]
-        out[n] = best
-    return out
-
-
-def transfer_sliders(conformed, refs, sliders, outfit):
-    """{slider: {shape: dense (n,3) diff}} - every UBE male slider moved onto the armor shapes (IDW of the k nearest
-    reference vertices, over body + hands + feet together)."""
-    U = np.vstack([r.verts for r in refs])
-    near = {}
-    for n in outfit:
-        d, I = knn(U, conformed[n], K)
-        w = 1.0 / (d ** 2 + 1e-4)
-        near[n] = (I, w / w.sum(1, keepdims=True))
-    out = {}
-    for name, attrs in sliders.items():
-        if attrs.get("uv") == "true" or attrs.get("zap") == "true":
-            continue
-        parts = []
-        for r in refs:
-            dn = r.sliders.get(name, (None, None))[1]
-            parts.append(r.osd[dn] if dn and dn in r.osd else np.zeros_like(r.verts))
-        D = np.vstack(parts)
-        if not np.abs(D).max() > 0:
-            continue
-        per = {}
-        for n in outfit:
-            I, w = near[n]
-            diff = (D[I] * w[..., None]).sum(1)
-            if np.abs(diff).max() > 1e-3:
-                per[n] = diff
-        if per:
-            out[name] = per
-    return out
-
-
-# ------------------------------------------------------------------ skin space (the guide's coordinates fix)
-FLOAT_GAP = 3.0       # stage 1: the armor's own body this far off every source body = suspicious (floating) mesh
-
-
-def skin_xf(shape, missing=None):
-    """(R 3x3, t 3, scale) of a pynifly shape's global-to-skin transform; `missing` when it has none / is
-    unreadable (None = read as identity)."""
-    try:
-        xf = shape.global_to_skin
-        R = np.array([xf.rotation[i][:] for i in range(3)], dtype=np.float64)
-        t = np.array(xf.translation[:], dtype=np.float64)
-        s = float(xf.scale)
-    except Exception:
-        return missing
-    if not np.isfinite(R).all() or not np.isfinite(t).all() or not s:
-        return missing
-    return R, t, s
-
-
-def is_identity(xf):
-    if xf is None:
-        return True
-    R, t, s = xf
-    return np.allclose(R, np.eye(3), atol=1e-5) and np.allclose(t, 0, atol=1e-4) and abs(s - 1) < 1e-5
-
-
-def skin_to_global(P, xf):
-    """Skin-space vertices -> skeleton (global) space. skin = s * R @ g + t  =>  g = R^T (skin - t) / s."""
-    if is_identity(xf):
-        return P
-    R, t, s = xf
-    return (P - t) @ R / s
-
-
-def global_to_skin_delta(D, xf):
-    """A global-space displacement expressed in the shape's skin space."""
-    if is_identity(xf):
-        return D
-    R, _t, s = xf
-    return s * (D @ R.T)
-
-
-def global_to_skin(G, xf):
-    if is_identity(xf):
-        return G
-    R, t, s = xf
-    return s * (G @ R.T) + t
-
-
-def same_xf(a, b):
-    if a is UNKNOWN or b is UNKNOWN:
-        return True
-    if is_identity(a) and is_identity(b):
-        return True
-    if a is None or b is None:
-        return False
-    return np.allclose(a[0], b[0], atol=1e-5) and np.allclose(a[1], b[1], atol=1e-4) and abs(a[2] - b[2]) < 1e-5
-
-
-def to_ref(P, xa, xr):
-    """Armor skin-space vertices -> the reference body's skin space (through skeleton space). Unchanged when the
-    armor and the reference share one skin transform (every Outfit Studio project), so armor that already
-    converted well is read exactly as before - and unchanged when the reference's transform is unknown."""
-    if xr is UNKNOWN or same_xf(xa, xr):
-        return P
-    return global_to_skin(skin_to_global(P, xa), xr)
-
-
-def from_ref_delta(D, xa, xr):
-    """A displacement in the reference's skin space -> the armor shape's skin space."""
-    if xr is UNKNOWN or same_xf(xa, xr):
-        return D
-    if not is_identity(xr):
-        R, _t, s = xr
-        D = D @ R / s
-    return global_to_skin_delta(D, xa)
-
-
-def space_check(raw, moved, body):
-    """(use the skin transform?, raw gap, transformed gap): the transform is used only when it brings the shapes
-    clearly closer to the reference body. Some meshes carry a stale skin transform while their vertices already sit
-    on the body (Outfit Studio's 'recalculate' case) - those stay exactly as they were read before."""
-    if body is None or not len(raw):
-        return True, None, None
-    idx = np.linspace(0, len(raw) - 1, min(len(raw), 3000)).astype(np.int64)
-    d_raw = float(np.median(ube_field.project(raw[idx], body.verts, body.tris)[2]))
-    d_x = float(np.median(ube_field.project(moved[idx], body.verts, body.tris)[2]))
-    return d_x < 0.7 * d_raw, d_raw, d_x
-
-
-def body_part(refs):
-    return next((r for r in refs if getattr(r, "key", "") == "body"), None)
-
-
-_REF_XF = {}
-_HIMBO = []
-
-
-def himbo_refs():
-    """HIMBO's base body parts (the space the HIMBO -> UBE field is made in), read once per process."""
-    if not _HIMBO:
+def cbbe_body():
+    """CBBE / 3BA base body parts (read once per process; [] when not found)."""
+    if not _CBBE:
         try:
-            _HIMBO.extend(ube_field.sources())
+            import s1_refs
+            _CBBE.append(s1_refs.cbbe_parts())
         except Exception:
-            pass
-    return _HIMBO
+            _CBBE.append([])
+    return _CBBE[0]
 
 
-def ref_xf(refs):
-    """Skin transform of the target body's main reference shape (None = identity, UNKNOWN = not readable)."""
-    body = next((r for r in refs if r.key == "body"), refs[0] if refs else None)
-    if body is None:
-        return UNKNOWN
-    key = (body.nif, body.shape)
-    if key not in _REF_XF:
-        try:
-            _REF_XF[key] = skin_xf(NifFile(body.nif).shape_dict[body.shape], UNKNOWN)
-        except Exception:
-            _REF_XF[key] = UNKNOWN
-    return _REF_XF[key]
-
-
-# ------------------------------------------------------------------ stage 1: which weight to convert from
-def _body_points(path, ref_names, target, xr=None):
-    """(points of the armor's own body in global space, shape names) of a mesh; raises NativeTarget like
-    make_project does."""
-    n = NifFile(path)
-    info = {s.name: ((s.textures.get("Diffuse", "") or ""), {p.id for p in s.partitions}) for s in n.shapes}
-    bodies = old_bodies(info, ref_names, target)
-    pts = [to_ref(np.array(s.verts, dtype=np.float64), skin_xf(s), xr)
-           for s in n.shapes if s.name in bodies
-           and "etc" not in info[s.name][0].lower() and len(s.verts)]
-    return (np.vstack(pts) if pts else np.zeros((0, 3))), {s.name for s in n.shapes}
-
-
-def pick_weight(src, sources, ref_names, target, log=print, xr=None):
-    """Stage 1, armor read from a game mesh: the _0 or the _1 mesh. The HIMBO refit guide converts from _0
-    ('Don't use _1 unless you know what you're doing'); _1 is kept only when its body matches a source body clearly
-    better, or when no untouched _0 is there (a _0 whose shapes differ from _1's is a mesh BodySlide built)."""
-    if not re.search(r"_1\.nif$", src, re.I):
-        return src
-    src0 = src[:-6] + "_0.nif"
-    if not os.path.isfile(src0):
-        return src
-    import stage_field
-    try:
-        E1, names1 = _body_points(src, ref_names, target, xr)
-        E0, names0 = _body_points(src0, ref_names, target, xr)
-    except NativeUbe:
-        return src
-    except Exception as e:                      # unreadable _0: stay with _1
-        log(f"   weight: _0 mesh unreadable ({e}), using _1")
-        return src
-    if names0 != names1:
-        log("   weight: _0 mesh is not the original (different shapes), using _1")
-        return src
-    if not len(E0) or not len(E1):
-        log("   weight: converting from the _0 mesh (refit guide)")
-        return src0
-    g0 = stage_field.best_gap(sources, E0)[0]
-    g1 = stage_field.best_gap(sources, E1)[0]
-    if g1 < 0.5 * g0:
-        log(f"   weight: the _1 mesh matches the source body better (gap {g1:.2f} vs {g0:.2f}), using _1")
-        return src
-    log(f"   weight: converting from the _0 mesh (gap {g0:.2f}, _1 {g1:.2f})")
-    return src0
-
-
-# ------------------------------------------------------------------ stage 1: the body's Dress / Cloak refit references
-# per body family: kind of piece -> (label for the log, regex on the reference template's name). HIMBO ships Dress A
-# (cone), Dress B (hourglass) and Cloak refits; CBBE 3BA's skirt / loincloth / cape references are its 'Curtain' ones.
-REFITS = {
-    "himbo": {"cloak": ("Refit: HIMBO Cloak", r"^\s*refit\s*:\s*himbo\s+cloak"),
-              "dress_a": ("Refit: HIMBO Dress A", r"^\s*refit\s*:\s*himbo\s+dress\s*a\b"),
-              "dress_b": ("Refit: HIMBO Dress B", r"^\s*refit\s*:\s*himbo\s+dress\s*b\b")},
-    "cbbe": {k: ("CBBE / 3BA Curtain", r"^(?!\s*convert).*(3ba|cbbe).*curtain|^(?!\s*convert).*curtain.*(3ba|cbbe)")
-             for k in ("cloak", "dress_a", "dress_b")},
-}
-_REFIT = {}
-
-
-def refit_name(kind, family="himbo"):
-    return REFITS[family][kind][0]
-
-
-def refit_parts(kind, family="himbo"):
-    """[Part] of the body family's refit reference for a kind of piece, [] when not installed (cached; 3BA first)."""
-    key = (family, kind)
-    if key not in _REFIT:
-        try:
-            import body_refs as refs_mod
-        except ImportError:                      # the female AIO keeps its stage-1 reference reader in s1_refs
-            import s1_refs as refs_mod
-        rx = re.compile(REFITS[family][kind][1], re.I)
-        hits = [t for t in env.all_templates() if rx.search(t[0])]
-        hits.sort(key=lambda t: (not re.search(r"3ba", t[0], re.I), len(t[0])))
-        parts_ = []
-        if hits:
-            try:
-                parts_ = refs_mod.template_parts(hits[0])
-            except Exception:
-                parts_ = []
-        _REFIT[key] = [p for p in parts_ if p.key == "body"]
-    return _REFIT[key]
-
-
-def body_landmarks(B):
-    """(crotch height, half distance between the legs' centres, hip width) of a body (vertices, skeleton space:
-    x right, y forward, z up)."""
-    z0, z1 = float(B[:, 2].min()), float(B[:, 2].max())
-    h = z1 - z0
-    crotch = z0 + 0.45 * h
-    for z in np.arange(z0 + 0.6 * h, z0 + 0.2 * h, -0.5):     # top down: the first band with no body near x = 0
-        band = B[np.abs(B[:, 2] - z) < 0.5]
-        if len(band) and np.abs(band[:, 0]).min() > 0.5:
-            crotch = float(z)
-            break
-    legs = B[(B[:, 2] < crotch - 4) & (B[:, 2] > crotch - 14)]
-    leg_x = float(np.median(np.abs(legs[:, 0]))) if len(legs) else 0.1 * h
-    hips = B[(B[:, 2] >= crotch) & (B[:, 2] <= crotch + 10)]
-    hip_w = float(np.ptp(hips[:, 0])) if len(hips) else 0.3 * h
-    return crotch, leg_x, hip_w
-
-
-def classify_shapes(conformed, refs):
-    """{shape: 'cloak' / 'dress_a' / 'dress_b' / None} of armor shapes already on the target body. A dress / robe
-    covers the gap between the legs below the crotch (cone-shaped A when its hem flares wider than the hips,
-    hourglass B otherwise); a cloak hangs behind the back."""
-    body = [r for r in refs if r.key == "body"]
-    if not body:
-        return {}
-    B = body[0].verts
-    BV, BF = body[0].verts, body[0].tris
-    crotch, leg_x, hip_w = body_landmarks(B)
-    out = {}
-    for n, V in conformed.items():
-        out[n] = None
-        if len(V) < 30 or np.ptp(V[:, 2]) < 15:
-            continue
-        # cloak: most of the piece behind the body, hanging past the waist
-        zb = np.clip(((V[:, 2] - B[:, 2].min()) // 5).astype(int), 0, None)
-        bz = np.clip(((B[:, 2] - B[:, 2].min()) // 5).astype(int), 0, None)
-        back = np.full(zb.max() + 1, np.inf)
-        for k in np.unique(bz):
-            if k <= zb.max():
-                back[k] = B[bz == k, 1].min()
-        behind = V[:, 1] < back[zb] - 0.5
-        if behind.mean() >= 0.55 and V[:, 2].min() < crotch - 5 and np.ptp(V[:, 2]) >= 30:   # not a quiver
-            out[n] = "cloak"
-            continue
-        low = V[V[:, 2] < crotch - 3]
-        if len(low) < 0.15 * len(V):
-            continue
-        dist = ube_field.project(low, BV, BF)[2]
-        if (dist <= 1.0).mean() > 0.5:          # most of it hugs the legs: pants / greaves (a loincloth flap on
-            continue                            # them must not turn the legs into a curtain)
-        between = (np.abs(low[:, 0]) < 0.6 * leg_x) & (dist > 1.0)
-        if between.mean() < 0.15:
-            continue
-        hem = V[V[:, 2] <= np.percentile(V[:, 2], 10)]
-        out[n] = "dress_a" if np.ptp(hem[:, 0]) > 1.25 * hip_w else "dress_b"
-    return out
-
-
-def group_kinds(kinds):
-    out = {}
-    for n, k in kinds.items():
-        if k:
-            out.setdefault(k, []).append(n)
-    return out
+def cbbe_xf():
+    """Skin transform of the CBBE / 3BA base body (the space 3BA outfits and the 3BA -> UBE reference are in)."""
+    import s1_projects as s1p
+    parts = cbbe_body()
+    return s1p.ref_xf(parts) if parts else s1p.UNKNOWN
 
 
 # ------------------------------------------------------------------ project
-class NativeTarget(NativeUbe):
-    """Stage 1: the mesh already carries the target body (HIMBO / CBBE) itself."""
-
-
-def old_bodies(info, ref_shape_names, target=None):
-    """Names of the armor's own skin shapes, by skin texture. A shape of the target body means the mesh is native."""
-    target = target or UBE
-    if any(n in ref_shape_names for n in info):
-        if target is UBE:
-            raise NativeUbe("the mesh already has the UBE body: nothing to convert")
-        raise NativeTarget(f"the mesh already has the {target.family.upper()} body")
-    return {n for n, (t, _p) in info.items() if target.body_rx.search(t.replace("/", "\\")) or "himbo" in n.lower()
-            or (target is CBBE and re.search(r"cbbe|3ba", n, re.I))}
-
-
-def make_project(base, src, ref, refs, resolver, log=print, slots=None, pv=None, target=None):
-    """Write one project (see _make_project). A conversion that fails part-way would leave a new .nif next to the old
-    .osd / .osp - a mismatched project that crashes BodySlide's Batch Build - so the piece's previous project files
-    are kept aside and put back when it fails (a piece converted for the first time leaves nothing behind)."""
-    b = base.replace("/", "\\")
-    nif = shape_nif(b, target)
-    keep = [nif, os.path.splitext(nif)[0] + ".osd", osp_path(b, target)] if BS else []
-    saved = {}
-    # a project left half-written by an older version (its .nif written well after its .osd) is no project to keep
-    broken = len(keep) > 1 and os.path.isfile(keep[0]) and os.path.isfile(keep[1]) and \
-        os.path.getmtime(keep[0]) - os.path.getmtime(keep[1]) > 120
-    for f in keep:
-        if os.path.isfile(f) and not broken:
-            saved[f] = f + ".keep"
-            shutil.copy2(f, saved[f])
-    try:
-        return _make_project(base, src, ref, refs, resolver, log=log, slots=slots, pv=pv, target=target)
-    except BaseException:
-        for f in keep:
-            try:
-                if f in saved:
-                    os.replace(saved[f], f)
-                elif os.path.isfile(f):
-                    os.remove(f)
-            except OSError:
-                pass
-        raise
-    finally:
-        for b in saved.values():
-            try:
-                os.remove(b)
-            except OSError:
-                pass
-
-
-def _make_project(base, src, ref, refs, resolver, log=print, slots=None, pv=None, target=None):
-    """Write the BodySlide project of one armor mesh on the target body (default: UBE male, from HIMBO armor).
-    ref = ube_field.load_cache(pv) - or, for stage 1, the list stage_field.load_sources() gives: the source body
-    that matches the armor's own body best is used; refs = the target body parts; pv = preset values (UBE: the
-    user's UBE male preset, required; stage 1: optional, {} = the body's zero shape)."""
-    target = target or UBE
-    if target.need_preset and not pv:
-        raise NoPreset("pick your UBE male preset first (the male body comes from it)")
-    pv = pv or {}
+def make_project(base, src, ref, refs, resolver, log=print, slots=None, single=False):
+    """single: a single-weight mesh (base.nif, no _0 / _1 pair, e.g. a veil): BodySlide builds it as one file."""
     base = base.replace("/", "\\")
     if src is None:
-        src = os.path.join(WORK, "meshes", base + "_1.nif")
+        mesh = base + (".nif" if single else "_1.nif")
+        src = os.path.join(WORK, "meshes", mesh)
         if not os.path.isfile(src):
-            src = resolver.extract(base + "_1.nif", WORK)
-        if not src:                                  # single-weight mesh (no _0/_1)
-            src = os.path.join(WORK, "meshes", base + ".nif")
-            if not os.path.isfile(src):
-                src = resolver.extract(base + ".nif", WORK)
+            src = resolver.extract(mesh, WORK)
         if not src:
             raise FileNotFoundError(base)
     try:
@@ -728,232 +211,234 @@ def _make_project(base, src, ref, refs, resolver, log=print, slots=None, pv=None
             raise OldrimMesh("Skyrim LE (Oldrim) mesh - the mod ships it in the old format; port it to SE first, "
                              "e.g. with Cathedral Assets Optimizer") from None
         raise
-    head = low is not None and low >= target.neck_z      # head pieces are converted too (helms, veils, circlets)
+    head = low is not None and low >= NECK_Z              # head pieces are converted too (helms, veils, circlets)
     if head:
         log(f"   head piece (lowest point z={low:.0f}, above the neck): converting anyway")
-    set_name = set_name_of(base, target)
+    set_name = "UBE Auto - " + base.replace("\\", " - ")
     folder = safe(set_name)
-    fname = safe(os.path.basename(base.replace("\\", "/")))
+    fname = safe(os.path.basename(base))
     shape_dir = os.path.join(BS, "ShapeData", folder)
     os.makedirs(shape_dir, exist_ok=True)
     nif_path = os.path.join(shape_dir, fname + ".nif")
     osd_name = fname + ".osd"
 
-    ref_names = {r.shape for r in refs}
-    if isinstance(ref, list) and target is not UBE:
-        # stage 1 (HIMBO refit guide): convert from the _0 mesh - the weight HIMBO's 'Convert: Vanilla to HIMBO'
-        # reference is made on - unless the _1 mesh clearly matches the reference better
-        src = pick_weight(src, ref, ref_names, target, log, ref_xf(refs))
     src_nif = NifFile(src)
     info = {s.name: ((s.textures.get("Diffuse", "") or ""), {p.id for p in s.partitions}) for s in src_nif.shapes}
-    g2s = {s.name: skin_xf(s) for s in src_nif.shapes}
-    bodies = old_bodies(info, ref_names, target)
+    bodies = {n for n, (t, _p) in info.items() if BODY_RX.search(t)}
     covered = set().union(*[info[n][1] for n in bodies]) if bodies else set()
-    use = [r for r in refs if r.partition in covered or (r.partitions & covered)]
+    use = [r for r in refs if r.partition in covered]
     if bodies and not use:       # body shape without known partitions: decide by texture
-        use = [r for r in refs if any(r.key[:4] in info[n][0].lower() for n in bodies)] or \
-              [r for r in refs if r.key == "body"]
-    add_refs(src, nif_path, use)
+        use = [r for r in refs if any(r.key[:4] in info[n][0].lower() or (r.key == "body" and "femalebody" in info[n][0].lower()) for n in bodies)][:1]
+    rename = {r.shape: r.shape + "_old3BA" for r in use if r.shape in info}
+    add_ube_refs(src, nif_path, [r.nif for r in use], rename)
+    bodies = {rename.get(n, n) for n in bodies}
+    ref_names = {r.shape for r in use}
 
     nif = SseNif(nif_path)
     shapes = [s for s in nif.shapes if s["name"] not in ref_names]
     pos = {s["block"]: nif.positions(s) for s in shapes}
-    # skinned shapes: vertices are stored in the shape's skin space; the skin's global-to-skin transform takes
-    # them to the skeleton space the reference bodies are in (Outfit Studio's coordinates - meshes whose skin
-    # transform was ignored were read off the body and "floated", which wrecked the fit)
-    space_refs = refs if target is not UBE else himbo_refs()
-    rxf = ref_xf(space_refs)
-    moved_xf = [s["name"] for s in shapes if s["skinned"] and not same_xf(g2s.get(s["name"]), rxf)]
+    # skinned shapes are read through their skin transform, in the CBBE / 3BA body's space (stage 1 writes the
+    # vanilla outfits' CBBE versions with their own transform kept). 3BA outfits made in Outfit Studio share the
+    # body's transform and are read exactly as before.
+    import s1_projects as s1p
+    g2s = {rename.get(x.name, x.name): s1p.skin_xf(x) for x in src_nif.shapes}
+    rxf = cbbe_xf()
+    moved_xf = [s["name"] for s in shapes if s["skinned"] and not s1p.same_xf(g2s.get(s["name"]), rxf)]
     if moved_xf:
         mv = [s for s in shapes if s["name"] in moved_xf]
         raw = np.vstack([pos[s["block"]] for s in mv])
-        use_xf, d_raw, d_x = space_check(raw, np.vstack([to_ref(pos[s["block"]], g2s.get(s["name"]), rxf)
-                                                         for s in mv]), body_part(space_refs))
+        use_xf, d_raw, d_x = s1p.space_check(raw, np.vstack([s1p.to_ref(pos[s["block"]], g2s.get(s["name"]), rxf)
+                                                             for s in mv]), s1p.body_part(cbbe_body()))
         if not use_xf:
             log(f"   coordinates: skin transform of {len(moved_xf)} shape(s) ignored - the mesh already sits on the "
                 f"body (gap {d_raw:.2f}, with the transform {d_x:.2f})")
-            rxf, moved_xf = UNKNOWN, []
-    gpos = {s["block"]: (to_ref(pos[s["block"]], g2s.get(s["name"]), rxf) if s["skinned"]
+            rxf, moved_xf = s1p.UNKNOWN, []
+    gpos = {s["block"]: (s1p.to_ref(pos[s["block"]], g2s.get(s["name"]), rxf) if s["skinned"]
                          else nif.to_global(s, pos[s["block"]])) for s in shapes}
-    if moved_xf and min(float(v[:, 2].min()) for v in gpos.values() if len(v)) >= target.neck_z:
-        head = True                                       # above the neck once read through its skin transform
     skinned = {s["name"] for s in shapes if s["skinned"]}
     if moved_xf:
         log(f"   coordinates: {len(moved_xf)} shape(s) read through their skin transform, e.g. {moved_xf[0]}")
-    tex_of = {n: t for n, (t, _p) in info.items()}
-    parts_of = {n: p for n, (_t, p) in info.items()}
+    tex_of = {rename.get(n, n): t for n, (t, _p) in info.items()}
+    parts_of = {rename.get(n, n): p for n, (_t, p) in info.items()}
     main = [s for s in shapes if s["name"] in bodies and "etc" not in tex_of.get(s["name"], "").lower()]
-    E = np.vstack([gpos[s["block"]] for s in main]) if main else np.zeros((0, 3))
-    source = None
-    if isinstance(ref, list):                   # stage 1: the body this armor was made on
-        import stage_field
-        source, ref = stage_field.choose(ref, E)
-    field = ube_field.Field(ref, E, "b")
-    if source is not None and field.body_fit is not None and field.body_fit.mean() > FLOAT_GAP:
-        log(f"   WARNING: the armor's own body is {field.body_fit.mean():.1f} units off every source body - "
-            f"check this piece in BodySlide (mesh may float)")
+    stack = lambda lst: np.vstack(lst) if lst else np.zeros((0, 3))
+    E = stack([gpos[s["block"]] for s in main])
+    E_feet = stack([gpos[s["block"]] for s in main if 37 in parts_of.get(s["name"], set())])
+    E_rest = stack([gpos[s["block"]] for s in main if 37 not in parts_of.get(s["name"], set())])
 
-    # stage 1: armor that cuts into its own (source) body is pushed out of it first - what the guide does with
-    # the brushes before conforming - so the conform does not carry the clipping over
-    pre = {}
-    if source is not None:
-        SV, SF, SN = surface([ref["R"]], [ref["RF"]])
-        for s in shapes:
-            if s["name"] in bodies:
-                continue
-            P = gpos[s["block"]]
-            sd, _n, clear = signed_depth(P, SV, SF, SN)
-            p = push_out(P, SV, SF, SN, gap=PRESET_GAP, lining=(sd <= -CLIP_BAND) & clear)
-            if np.abs(p).sum():
-                pre[s["name"]] = p
-        if pre:
-            log(f"   pre-fit: pushed {sum(int((np.abs(p).sum(1) > 0).sum()) for p in pre.values())} point(s) "
-                f"out of the source body before conforming")
+    # high heels: the outfit's feet stand on tiptoe -> use UBE feet with HiHeelz_CBBE baked in
+    # (also for outfits without 3BA feet inside, e.g. leggings made for heels: judged by the outfit itself)
+    feet = next(r for r in refs if r.key == "feet")
+    feet_in = feet in use
+    heel_dn = feet.sliders.get(HEEL, (None, None))[1]
+    Vh, heel_fit = None, None
+    if heel_dn and heel_dn in feet.osd:
+        cand = feet.verts + feet.osd[heel_dn]
+        probe = E_feet if len(E_feet) else stack(
+            [gpos[s["block"]][gpos[s["block"]][:, 2] < 8] for s in shapes if s["name"] not in bodies])
+        if len(probe) >= 30:
+            dh = knn(cand, probe)[0][:, 0].mean()
+            if dh < 0.5 * knn(feet.verts, probe)[0][:, 0].mean() and dh < 1.5:
+                Vh = cand
+    # Stockings, pantyhose, bodystockings (a piece that does not take the feet slot 37) are often made in a high-heel
+    # pose. Barefoot - or in flat shoes - the game shows the flat skin feet, and the heel-posed foot part hangs
+    # under them. Find the heel height that fits the piece and pull its foot part onto the flat UBE foot; the
+    # HiHeelz slider is still transferred, so a heel morph can bring it back. Shoes and boots (slot 37) keep heels.
+    flat = None
+    if slots is not None and 37 not in slots and not len(E_feet) and heel_dn and heel_dn in feet.osd:
+        P_low = stack([gpos[s["block"]][gpos[s["block"]][:, 2] < 8] for s in shapes if s["name"] not in bodies
+                       and tex_of.get(s["name"]) and not re.match(r"(?i)(virtual|collision)", s["name"])])
+        sole = feet.verts[:, 2].min()
+        D = feet.osd[heel_dn]
+        if len(P_low):                                  # only what wraps the foot itself (not a cape's hem, a
+            near = np.minimum(knn(feet.verts, P_low)[0][:, 0], knn(feet.verts + D, P_low)[0][:, 0]) < 4.0
+            P_low = P_low[near]                         # a skirt or a floor plane behind / around it)
+        if len(P_low) >= 30 and (P_low[:, 2] < sole - 0.3).mean() > 0.15:
+            d_flat = knn(feet.verts, P_low)[0][:, 0].mean()
+            d_fit, h = min((knn(feet.verts + h * D, P_low)[0][:, 0].mean(), h) for h in np.linspace(0.25, 2.0, 15))
+            if d_fit < 1.2 and d_fit < 0.6 * d_flat:     # it really is a foot in a heel pose
+                Vfit = feet.verts + h * D
+                tri, bary, _dist = ube_field.project(P_low, Vfit, feet.tris)
+                flat = (P_low, ube_field.interp(feet.verts - Vfit, feet.tris, tri, bary), round(float(h), 2))
+                Vh = None                               # anti-clip and sliders against the flat feet
+    if flat is not None:
+        field = ube_field.Field(ref, E_rest, "b", fixed=flat[:2], t3_exclude=ref["T3"][:, 2] < 16)
+    elif Vh is not None and not len(E_feet):
+        # no 3BA feet to map from: the 3BA heel foot is within ~0.3 of UBE's, so pin the foot area to UBE's heel foot
+        field = ube_field.Field(ref, E_rest, "b", fixed=(Vh, np.zeros_like(Vh)), t3_exclude=ref["T3"][:, 2] < 16)
+    elif Vh is not None:
+        tri, bary, dist = ube_field.project(E_feet, Vh, feet.tris)
+        q = ube_field.interp(Vh, feet.tris, tri, bary)
+        heel_fit = round(float(dist.mean()), 3)
+        field = ube_field.Field(ref, E_rest, "b", fixed=(E_feet, q - E_feet), t3_exclude=ref["T3"][:, 2] < 16)
+    else:
+        field = ube_field.Field(ref, E, "b")
+    ref_verts = {r.shape: (Vh if Vh is not None and r is feet else r.verts) for r in use}
 
-    disp, conformed = {}, {}
-    for s in shapes:
-        P = gpos[s["block"]] + pre.get(s["name"], 0.0)
-        d = field(P) + pre.get(s["name"], 0.0)
-        disp[s["name"]] = d
-        conformed[s["name"]] = gpos[s["block"]] + d
-
-    # sliders: union of body, hands, feet; transferred from all parts together
-    sliders = OrderedDict()
+    # anti-clip surface: UBE body + feet (heel pose if any) + hands, outward face normals
+    SV, SF, off = [], [], 0
     for r in refs:
-        for name, (attrs, _dn) in r.sliders.items():
-            sliders.setdefault(name, attrs)
-    outfit = [s["name"] for s in shapes if s["name"] not in bodies]
-    transfers = transfer_sliders(conformed, refs, sliders, outfit)
-    if target is not UBE and target.family in REFITS:
-        # robes / dresses / cloaks take the body's sliders from its own Dress / Cloak / Curtain refit references,
-        # not the plain body (a skirt following each leg on its own tears between the legs)
-        kinds = classify_shapes({n: conformed[n] for n in outfit}, refs)
-        for kind, names in group_kinds(kinds).items():
-            parts_ = refit_parts(kind, target.family)
-            if not parts_:
-                log(f"   refit: {', '.join(names)} look like a {kind}, but the '{refit_name(kind, target.family)}' "
-                    f"reference is not installed - used the body")
-                continue
-            extra = transfer_sliders(conformed, parts_, sliders, names)
-            had = {k for k, v in transfers.items() if any(n in v for n in names)}
-            if len(set(extra) & had) < 0.5 * max(len(had), 1):
-                log(f"   refit: '{refit_name(kind, target.family)}' has too few of the body's sliders ({len(extra)} vs "
-                    f"{len(had)}) - kept the body's for {', '.join(names)}")
-                continue
-            for sname in transfers:
-                for n in names:
-                    transfers[sname].pop(n, None)
-            for sname, per in extra.items():
-                transfers.setdefault(sname, {}).update(per)
-            transfers = {k: v for k, v in transfers.items() if v}
-            log(f"   refit: {', '.join(names)} -> '{refit_name(kind, target.family)}' sliders")
-
-    # anti-clip: the user's male preset at weight 0 and 100 - the body they really build and wear
-    surfaces = {w: body_surface(refs, pv, w) for w in (0, 1)}
-    pushed = set()
-    for _round in range(PRESET_ROUNDS):
-        pp = preset_push({n: conformed[n] for n in outfit}, transfers, sliders, surfaces, pv)
-        moved = False
-        for n, p in pp.items():
-            hit = np.nonzero(np.abs(p).sum(1) > 0)[0]
-            if not len(hit):
-                continue
-            moved = True
-            pushed.update((n, int(i)) for i in hit)
-            disp[n] = disp[n] + p
-            conformed[n] = conformed[n] + p
-        if not moved:
-            break
-
+        v = Vh if Vh is not None and r is feet else r.verts
+        SV.append(v); SF.append(r.tris + off); off += len(v)
+    SV, SF = np.vstack(SV), np.vstack(SF)
+    SN = np.cross(SV[SF[:, 1]] - SV[SF[:, 0]], SV[SF[:, 2]] - SV[SF[:, 0]])
+    SN /= np.linalg.norm(SN, axis=1, keepdims=True) + 1e-12
+    pushed = 0
+    conformed = {}
     for s in shapes:
-        d = disp[s["name"]]
-        nif.set_positions(s, pos[s["block"]] + (from_ref_delta(d, g2s.get(s["name"]), rxf) if s["skinned"]
+        d = field(gpos[s["block"]])
+        if flat is not None and re.search(r"(?i)ground", s["name"]) and not tex_of.get(s["name"]):
+            d = np.zeros_like(d)                         # the SMP floor plane stays on the floor
+        if s["name"] not in bodies:
+            p = push_out(gpos[s["block"]] + d, SV, SF, SN)
+            pushed += int((np.abs(p).sum(1) > 0).sum())
+            d = d + p
+        conformed[s["name"]] = gpos[s["block"]] + d
+        nif.set_positions(s, pos[s["block"]] + (s1p.from_ref_delta(d, g2s.get(s["name"]), rxf) if s["skinned"]
                                                 else nif.to_local_delta(s, d)))
+    if Vh is not None and feet_in:
+        fs = next(s for s in nif.shapes if s["name"] == feet.shape)
+        if not fs["skinned"]:
+            raise ValueError("UBE feet shape is not skinned")
+        nif.set_positions(fs, Vh)
     nif.save(nif_path)
-
-    # bone weights: copy the UBE body/hands/feet weights onto the conformed armor shapes
+    # bone weights: copy the UBE body/feet/hands weights onto the conformed outfit shapes
     with open(nif_path, "rb") as f:
         before_weights = f.read()
     if head:
         log("   weights: head piece - kept the author's bone weights (body weights would bend it with the neck)")
     else:
-        ube_weights.copy_weights(nif_path, outfit, refs, [r.verts for r in refs], log=log)
+        ube_weights.copy_weights(nif_path, [s["name"] for s in shapes if s["name"] not in bodies], refs,
+                                 [Vh if Vh is not None and r is feet else r.verts for r in refs], log=log)
     # HDT-SMP safety net: a bone the physics XML does not declare falls to the floor and drags the skeleton with it.
+    # Whatever the weight copy did, the result may not have a falling bone the outfit's own source did not have.
     if smp_check.has_smp(nif_path):
         new = {(s, b) for s, b in smp_falling(nif_path, resolver) - smp_falling(src, resolver)
-               if s not in ref_names}
+               if s not in ref_names}                # the added UBE body / feet / hands are zapped at build time
         if new:
             with open(nif_path, "wb") as f:
                 f.write(before_weights)
             log(f"   weights: kept the author's weights (HDT-SMP: {len(new)} bone(s) would have fallen, e.g. "
                 f"{sorted(b for _s, b in new)[0]})")
-    bodytri.neutralize_source(nif_path)       # the HIMBO BODYTRI would make RaceMenu / OBody read HIMBO morphs
+    # the 3BA outfit's own BODYTRI (its 3BA morph file) must not survive: BodySlide adds the UBE one after it and
+    # RaceMenu / OBody would read the old one, so the outfit would never follow the body's preset (bodytri.py)
+    bodytri.neutralize_source(nif_path)
 
-    # zaps: the old body always; the UBE parts where the author had cut the old body away. Judged against the old
-    # body's SURFACE (not its vertices), so sparse HIMBO areas never punch holes into the UBE skin.
     entries, zap_rows, hidden = [], [], {}
     for s in shapes:
         if s["name"] in bodies:
             idx = np.arange(s["nverts"])
-            entries.append((s["name"] + target.zap, idx, np.tile([0.0, 1.0, 0.0], (len(idx), 1))))
-            zap_rows.append((s["name"] + target.zap, s["name"]))
-    tris_of = {x.name: np.array(x.tris, dtype=np.int64) for x in src_nif.shapes}
+            entries.append((s["name"] + ZAP, idx, np.tile([0.0, 1.0, 0.0], (len(idx), 1))))
+            zap_rows.append((s["name"] + ZAP, s["name"]))
+    Ec = E + field(E) if len(E) else E
+    tris_of = {rename.get(x.name, x.name): np.array(x.tris, dtype=np.int64) for x in src_nif.shapes}
     for r in use:
-        olds = [n for n in bodies if (parts_of.get(n, set()) & ({r.partition} | r.partitions)) and n in conformed]
-        olds = olds or [s["name"] for s in main if s["name"] in conformed]
-        olds = [n for n in olds if len(tris_of.get(n, ())) and len(conformed[n])]
-        if olds:
+        olds = [n for n in bodies if r.partition in parts_of.get(n, set()) and n in conformed]
+        if r.key in ("feet", "hands") and olds:
+            # keep only the UBE feet/hands that lie on the (conformed) surface the author kept
             Vs, Fs, off = [], [], 0
             for n in olds:
                 Vs.append(conformed[n]); Fs.append(tris_of[n] + off); off += len(conformed[n])
-            _t, _b, ds = ube_field.project(r.verts, np.vstack(Vs), np.vstack(Fs))
-            far = ds > (ZAP_SURFACE if r.key in ("feet", "hands") else BODY_ZAP)
-            if r.key == "body":         # the neck under the jaw always stays: the head mesh ends there, a hole shows
-                far &= ~neck_column(r.verts, target.neck_z)
-            hide = np.nonzero(far)[0]
+            _t, _b, ds = ube_field.project(ref_verts[r.shape], np.vstack(Vs), np.vstack(Fs))
+            hide = np.nonzero(ds > ZAP_SURFACE)[0]
+        elif len(Ec):
+            dist, _ = knn(Ec, ref_verts[r.shape])
+            hide = np.nonzero(dist[:, 0] > 1.2)[0]
         else:
             hide = np.arange(len(r.verts))
         hidden[r.shape] = (len(hide), len(r.verts))
         if len(hide):
-            entries.append((r.shape + target.zap, hide, np.tile([0.0, 1.0, 0.0], (len(hide), 1))))
-            zap_rows.append((r.shape + target.zap, r.shape))
+            entries.append((r.shape + ZAP, hide, np.tile([0.0, 1.0, 0.0], (len(hide), 1))))
+            zap_rows.append((r.shape + ZAP, r.shape))
 
+    # sliders: union of body, feet, hands; transfer from all three parts
+    sliders = OrderedDict()
+    for r in refs:
+        for name, (attrs, _dn) in r.sliders.items():
+            sliders.setdefault(name, attrs)
+    U = np.vstack([Vh if Vh is not None and r is feet else r.verts for r in refs])
+    outfit = [s["name"] for s in shapes if s["name"] not in bodies]
+    near = {}
+    for n in outfit:
+        d, I = knn(U, conformed[n], K)
+        w = 1.0 / (d ** 2 + 1e-4)
+        near[n] = (I, w / w.sum(1, keepdims=True))
     data_for = {}
-    for name in sliders:
+    for name, attrs in sliders.items():
         rows = []
+        if Vh is not None and name == HEEL:   # already baked into the feet; the outfit is in heel pose
+            data_for[name] = rows
+            continue
         for r in use:
-            if name in r.sliders and r.sliders[name][1] and name in r.data_text:
-                rows.append((r.data_name.get(name) or r.sliders[name][1], r.shape, r.data_text[name]))
-        for n, diff in transfers.get(name, {}).items():
-            if n in skinned:                                # slider data lives in the shape's own skin space
-                diff = from_ref_delta(diff, g2s.get(n), rxf)
-            keep = np.nonzero(np.abs(diff).max(1) > 1e-5)[0]
-            if len(keep):
-                entries.append((n + name, keep, diff[keep]))
-                rows.append((n + name, n, None))
+            if name in r.sliders and r.sliders[name][1]:
+                rows.append((r.sliders[name][1], r.shape, r.folder + ".osd"))
+        if attrs.get("uv") != "true" and attrs.get("zap") != "true":
+            parts = []
+            for r in refs:
+                dn = r.sliders.get(name, (None, None))[1]
+                parts.append(r.osd[dn] if dn and dn in r.osd else np.zeros_like(r.verts))
+            D = np.vstack(parts)
+            if np.abs(D).max() > 0:
+                for n in outfit:
+                    I, w = near[n]
+                    diff = (D[I] * w[..., None]).sum(1)
+                    if n in skinned:                            # slider data lives in the shape's skin space
+                        diff = s1p.from_ref_delta(diff, g2s.get(n), rxf)
+                    mag = np.abs(diff).max(1)
+                    keep = np.nonzero(mag > 1e-5)[0]
+                    if len(keep) and mag.max() > 1e-3:
+                        entries.append((n + name, keep, diff[keep]))
+                        rows.append((n + name, n, None))
         data_for[name] = rows
     write_osd(os.path.join(shape_dir, osd_name), entries)
-    write_osp(set_name, folder, fname, osd_name, base, use, shapes, sliders, data_for, zap_rows, target)
 
-    n_tr = sum(1 for rows in data_for.values() for r in rows if r[2] is None)
-    fit = None if field.body_fit is None else round(float(field.body_fit.mean()), 3)
-    log(f"== {set_name}: " + (f"made for {source}, " if source else "") +
-        f"shapes {len(shapes)} (old body {sorted(bodies)}), {target.family.upper()} parts {[r.key for r in use]}, "
-        f"hidden {hidden}, slider data {n_tr}, body fit {fit}, pushed out at preset {len(pushed)}")
-    if source is not None:
-        log(f"SOURCE: {source}")
-    return set_name
-
-
-def write_osp(set_name, folder, fname, osd_name, base, use, shapes, sliders, data_for, zap_rows, target=None):
-    target = target or UBE
-    out_dir, _sep, out_file = base.replace("/", "\\").rpartition("\\")
+    out_dir, out_file = os.path.split(base)
     L = ['<?xml version="1.0" encoding="UTF-8"?>', '<SliderSetInfo version="1">',
          f'    <SliderSet name={quoteattr(set_name)}>',
          f'        <DataFolder>{escape(folder)}</DataFolder>',
          f'        <SourceFile>{escape(fname)}.nif</SourceFile>',
-         f'        <OutputPath>{escape(chr(92).join(x for x in ["meshes", target.mesh_prefix, out_dir] if x))}</OutputPath>',
-         f'        <OutputFile GenWeights="true" PreventMorphFile="false" KeepZappedShapes="false">{escape(out_file)}</OutputFile>']
+         f'        <OutputPath>{escape(chr(92).join(["meshes", "!UBE", out_dir]))}</OutputPath>',
+         f'        <OutputFile GenWeights="{"false" if single else "true"}" PreventMorphFile="false" KeepZappedShapes="false">{escape(out_file)}</OutputFile>']
     for r in use:
         L.append(f'        <Shape target={quoteattr(r.shape)} DataFolder={quoteattr(r.folder)} SmoothSeamNormalsAngle="120">{escape(r.shape)}</Shape>')
     for s in shapes:
@@ -968,10 +453,10 @@ def write_osp(set_name, folder, fname, osd_name, base, use, shapes, sliders, dat
             if ext is None:
                 L.append(f'            <Data name={quoteattr(dn)} target={quoteattr(tgt)} local="true">{escape(osd_name + chr(92) + dn)}</Data>')
             else:
-                L.append(f'            <Data name={quoteattr(dn)} target={quoteattr(tgt)}>{escape(ext)}</Data>')
+                L.append(f'            <Data name={quoteattr(dn)} target={quoteattr(tgt)}>{escape(ext + chr(92) + dn)}</Data>')
         L.append("        </Slider>")
     if zap_rows:
-        L.append(f'        <Slider name="{target.zap}" invert="false" small="100" big="100" zap="true" hidden="true">')
+        L.append(f'        <Slider name="{ZAP}" invert="false" small="100" big="100" zap="true" hidden="true">')
         for dn, tgt in zap_rows:
             L.append(f'            <Data name={quoteattr(dn)} target={quoteattr(tgt)} local="true">{escape(osd_name + chr(92) + dn)}</Data>')
         L.append("        </Slider>")
@@ -979,72 +464,22 @@ def write_osp(set_name, folder, fname, osd_name, base, use, shapes, sliders, dat
     os.makedirs(os.path.join(BS, "SliderSets"), exist_ok=True)
     with open(os.path.join(BS, "SliderSets", folder + ".osp"), "w", encoding="utf-8") as f:
         f.write("\n".join(L))
+    n_tr = sum(1 for rows in data_for.values() for r in rows if r[2] is None)
+    fit = None if field.body_fit is None else round(float(field.body_fit.mean()), 3)
+    log(f"== {set_name}: shapes {len(shapes)} (old body {sorted(bodies)}), UBE parts {[r.key for r in use]}, "
+        f"hidden {hidden}, slider data {n_tr}, body fit {fit}, pushed out {pushed}"
+        + (f", FLAT FEET (heel-posed foot part pulled onto the flat foot, heel {flat[2]})" if flat is not None else "") + (f", HEELS (feet fit {heel_fit})" if Vh is not None and heel_fit is not None else ", HEELS (outfit pose)" if Vh is not None else ""))
+    return set_name
 
 
-_GROUPS = []
-
-
-def ube_male_groups():
-    """BodySlide groups UBE's male body set is in (e.g. 'UBE Male'): our sets join them so UBE male presets apply."""
-    if _GROUPS:
-        return _GROUPS[0]
-    want = {n for n, _o in env.ube_male_sets()}
-    out = []
-    for d in env.bodyslide_dirs("SliderGroups"):
-        for fn in os.listdir(d):
-            if not fn.lower().endswith(".xml"):
-                continue
-            try:
-                root = ET.parse(os.path.join(d, fn)).getroot()
-            except (ET.ParseError, OSError):
-                continue
-            for g in root.iter("Group"):
-                if g.get("name") != GROUP and want & {m.get("name") for m in g.iter("Member")}:
-                    if g.get("name") not in out:
-                        out.append(g.get("name"))
-    _GROUPS.append(out or ["UBE Male"])
-    return _GROUPS[0]
-
-
-def body_groups(target):
-    """BodySlide groups the target body's own set is in (e.g. 'HIMBO', 'CBBE', 'UBE Male'): our sets join them so
-    the user's presets for that body apply to them."""
-    if target is UBE:
-        return ube_male_groups()
-    key = "_groups_" + target.family
-    if key in _GROUP_CACHE:
-        return _GROUP_CACHE[key]
-    t = env.refit_template() if target is HIMBO else env.cbbe_body_template()
-    want = {t[2]} if t else set()
-    out = []
-    for d in env.bodyslide_dirs("SliderGroups"):
-        for fn in os.listdir(d):
-            if not fn.lower().endswith(".xml"):
-                continue
-            try:
-                root = ET.parse(os.path.join(d, fn)).getroot()
-            except (ET.ParseError, OSError):
-                continue
-            for g in root.iter("Group"):
-                if g.get("name") != target.group and want & {m.get("name") for m in g.iter("Member")}:
-                    if g.get("name") not in out:
-                        out.append(g.get("name"))
-    _GROUP_CACHE[key] = out or [target.family.upper()]
-    return _GROUP_CACHE[key]
-
-
-_GROUP_CACHE = {}
-
-
-def write_group(members, target=None):
-    target = target or UBE
-    path = os.path.join(BS, "SliderGroups", target.group + ".xml")
+def write_group(members):
+    path = os.path.join(BS, "SliderGroups", GROUP + ".xml")
     old = set()
     if os.path.exists(path):
         old = {m.get("name") for m in ET.parse(path).getroot().iter("Member")}
     allm = sorted(old | set(members))
     L = ['<?xml version="1.0" encoding="UTF-8"?>', "<SliderGroups>"]
-    for g in [target.group] + body_groups(target):   # also join the body's own groups so its presets apply
+    for g in (GROUP, "UBE"):  # also join "UBE" so the user's UBE presets apply to these sets
         L.append(f"    <Group name={quoteattr(g)}>")
         L += [f"        <Member name={quoteattr(m)}/>" for m in allm]
         L.append("    </Group>")
@@ -1065,14 +500,13 @@ def main(argv):
             jobs.append((base, src))
         else:
             jobs.append((a, None))
-    pv = preset_values(env.preset())
+    ref = ube_field.load_cache()
     refs = load_refs()
-    ref = ube_field.load_cache(pv, dst=refs)
     resolver = Resolver()
     made, failed = [], []
     for base, src in jobs:
         try:
-            made.append(make_project(base, src, ref, refs, resolver, pv=pv))
+            made.append(make_project(base, src, ref, refs, resolver))
         except Exception as e:  # keep going; report at the end
             failed.append((base, repr(e)))
             print(f"!! {base}: {e!r}")

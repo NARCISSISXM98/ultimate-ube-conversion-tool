@@ -1,45 +1,64 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
-"""Geometry for the HIMBO -> UBE male displacement field.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
+"""Geometry for the 3BA -> UBE (user preset) displacement field.
 
-There is no official 'HIMBO to UBE' conversion reference, and UBE's male sets share UBE's base shape (the male body
-comes from sliders), so the reference is made here, once per modpack and preset (cached as field_<hash>.npz):
-  R      = HIMBO base body (+ hands / feet), zero sliders: the body the HIMBO armor was made on
-  Ubase  = UBE male body / hands / feet at zero sliders (what BodySlide projects are built on)
-  Umale  = the same at the user's UBE male preset (the body the character really has)
-  R is fitted onto Umale (smoothed non-rigid closest-point fit: coarse first, then fine), each HIMBO point then
-  sits on a UBE triangle with barycentric weights; the same triangle and weights on Ubase give Rtb. So an armor
-  point carried to Rtb lands, once BodySlide applies the preset's sliders, exactly where the male body is.
-  T3 / T3tb = R / Rtb where the fit is good: fills body regions an armor author trimmed away.
-Per armor: points on its embedded old body (or T3) carry a displacement; every armor vertex gets the
-inverse-distance-weighted displacement of its k nearest such points.
+Reference chain (built once per modpack, cached in the work folder as field_cache.npz; rebuilt when one of
+the reference files changes):
+  R   = "3BA to UBE 2.0" reference base (3BA shape), R + slider == UBE base shape (UBE's "Conversion references")
+  U   = UBE base body+feet+hands (BodySlide ShapeData of UBE 2.0)
+  Rtb[i] = where reference vertex i ends up on the UBE base shape ("b" = zero sliders, what BodySlide projects use)
+  T3  = CBBE 3BA Ref body (zero sliders) with its targets T3tb (via projection onto R)
+Per outfit: points on its embedded body (or T3 where the body was trimmed away) carry a displacement;
+every outfit vertex gets the inverse-distance-weighted displacement of its k nearest such points.
 """
-import hashlib
-import json
 import os
 
 import numpy as np
 
 import env
-from body_refs import MissingReference  # noqa: F401  (re-exported)
+from nifly_env import NifFile, knn, read_osd
 
-CACHE_VERSION = 1
-MAX_REF_DIST = 1.5          # HIMBO points the fit leaves farther than this from UBE are not used as fill
-ROUNDS = (40, 20, 10, 5, 2, 0)   # smoothing passes per fit round: stiff (whole-body) first, then local
-
-
-def knn(points, queries, k=1):
-    from nifly_env import knn as _knn
-    return _knn(points, queries, k)
+CACHE = os.path.join(env.WORK, "field_cache.npz") if env.WORK else None
+CACHE_VERSION = 2
 
 
-def sources():
-    import body_refs
-    return body_refs.himbo_parts()
+class MissingReference(RuntimeError):
+    """A file from UBE 2.0, its Conversion references or CBBE 3BA is not installed."""
 
 
 def parts():
-    import body_refs
-    return body_refs.ube_male_parts()
+    """[(key, partition, nif, osd, osp)] of the UBE base body / feet / hands, wherever UBE 2.0 is installed."""
+    out = []
+    for key, partition, folder in env.UBE_PARTS:
+        nif, osd, osp = env.ube_part(folder)
+        if not (nif and osd and osp):
+            raise MissingReference(f"UBE 2.0 BodySlide files not found ({folder}). Install UBE 2.0 and enable it.")
+        out.append((key, partition, nif, osd, osp))
+    return out
+
+
+def inputs():
+    """Every file the reference cache is built from: (conversion nif, conversion osd, 3BA ref nif, part nifs)."""
+    rn, ro = env.conversion_ref()
+    if not rn:
+        raise MissingReference("UBE's 'Conversion references' (3BA to UBE 2.0) are not installed. Download the "
+                               "optional file 'Conversion references' from the UBE 2.0 page and install it in MO2.")
+    t3 = env.t3_ref()
+    if not t3:
+        raise MissingReference("CBBE 3BA (3BBB) is not installed or not enabled (CBBE 3BA Ref.nif not found).")
+    return rn, ro, t3, [p[2] for p in parts()]
+
+
+def _signature(files):
+    out = []
+    for f in files:
+        st = os.stat(f)
+        out.append(f"{os.path.normcase(f)}|{int(st.st_mtime)}|{st.st_size}")
+    return np.array([str(CACHE_VERSION)] + out)
+
+
+def mesh(path):
+    s = NifFile(path).shapes[0]
+    return np.array(s.verts, dtype=np.float64), np.array(s.tris, dtype=np.int64)
 
 
 # ------------------------------------------------------------------ closest point on a triangle mesh
@@ -115,100 +134,51 @@ def interp(values, F, tri, bary):
     return (values[f[:, 0]] * bary[:, 0:1] + values[f[:, 1]] * bary[:, 1:2] + values[f[:, 2]] * bary[:, 2:3])
 
 
-# ------------------------------------------------------------------ the HIMBO -> UBE male fit
-def stack(parts_):
-    Vs, Fs, off = [], [], 0
-    for p in parts_:
-        Vs.append(p.verts); Fs.append(p.tris + off); off += len(p.verts)
-    return np.vstack(Vs), np.vstack(Fs)
-
-
-def at_preset(p, pv, size="small"):
-    """Vertices of a reference part with a preset applied (BodySlide's slider rule, inverted sliders included)."""
-    v = p.verts.copy()
-    for name, (attrs, dn) in p.sliders.items():
-        if attrs.get("zap") == "true" or attrs.get("uv") == "true" or not dn or dn not in p.osd:
-            continue
-        val = pv.get(name, {}).get(size, float(attrs.get(size, 0) or 0))
-        if attrs.get("invert") == "true":
-            val = 100 - val
-        if val:
-            v += val / 100.0 * p.osd[dn]
-    return v
-
-
-def register(R, RF, U, UF, rounds=ROUNDS, log=None):
-    """Smoothed non-rigid fit of mesh (R, RF) onto surface (U, UF). Returns (tri, bary, dist) of the fitted points
-    on U. Each round moves every point to its closest point on U, with the moves averaged over mesh neighbours
-    `s` times, so the body moves as a whole first and only then settles locally (no folding into gaps)."""
-    n = len(R)
-    e = RF[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
-    e = np.unique(np.sort(np.vstack([e, e[:, ::-1]]), axis=1), axis=0)     # each mesh edge once
-    loop = e[:, 0] == e[:, 1]                                              # a degenerate triangle: once
-    src = np.concatenate([e[~loop, 0], e[~loop, 1], e[loop, 0]])           # both directions
-    dst = np.concatenate([e[~loop, 1], e[~loop, 0], e[loop, 0]])
-    deg = np.bincount(src, minlength=n).astype(np.float64)
-    deg[deg == 0] = 1.0
-
-    def neighbour_sum(d):                       # A @ d with A the mesh adjacency (plain numpy, no scipy)
-        out = np.zeros_like(d)
-        np.add.at(out, src, d[dst])
-        return out
-    X = R.copy()
-    for s in rounds:
-        tri, bary, dist = project(X, U, UF)
-        d = interp(U, UF, tri, bary) - X
-        for _ in range(s):
-            d = 0.5 * d + 0.5 * neighbour_sum(d) / deg[:, None]
-        X = X + d
-        if log:
-            log(f"   fit round (smoothing {s}): mean distance {dist.mean():.3f}")
-    return project(X, U, UF)
-
-
-def build(R, RF, Ubase, Umale, UF, log=print):
-    """The cache dict from raw arrays (kept apart from file reading so it can be tested on its own)."""
-    _t, _b, d0 = project(R, Umale, UF)
-    tri, bary, dist = register(R, RF, Umale, UF)
-    log(f"HIMBO -> UBE male fit: start mean gap {d0.mean():.3f}, after fit mean {dist.mean():.4f} "
-        f"p99 {np.percentile(dist, 99):.3f}")
-    out = {"R": R, "RF": RF, "fit": dist}
-    out["Rtb"] = interp(Ubase, UF, tri, bary)
-    ok = dist <= MAX_REF_DIST
-    out["T3"], out["T3tb"] = R[ok], out["Rtb"][ok]
+# ------------------------------------------------------------------ reference cache
+def build_cache(log=print):
+    rn, ro, t3_path, part_nifs = inputs()
+    R, RF = mesh(rn)
+    S = next(iter(read_osd(ro, len(R)).values()))
+    Us, UFs = [], []
+    off = 0
+    for nif in part_nifs:
+        v, f = mesh(nif)
+        Us.append(v); UFs.append(f + off); off += len(v)
+    U, UF = np.vstack(Us), np.vstack(UFs)
+    tri, bary, dist = project(R + S, U, UF)
+    log(f"reference+slider -> UBE base surface: mean {dist.mean():.4f}  p99 {np.percentile(dist, 99):.4f}  max {dist.max():.3f}")
+    if dist.mean() > 0.5:
+        raise MissingReference("The installed '3BA to UBE 2.0' reference does not match the installed UBE 2.0 body "
+                               f"(mean distance {dist.mean():.2f}). Update both to the same UBE version.")
+    out = {"R": R, "RF": RF}
+    out["Rtb"] = interp(U, UF, tri, bary)      # "b" = UBE base shape (zero sliders), for BodySlide projects
+    T3, _ = mesh(t3_path)
+    ttri, tbary, tdist = project(T3, R, RF)
+    log(f"3BA Ref -> reference surface: mean {tdist.mean():.4f}  p99 {np.percentile(tdist, 99):.4f}")
+    ok = tdist <= 1.5                     # 3BA Ref has a neck/head stub the reference does not cover
+    log(f"3BA Ref points usable: {ok.sum()} of {len(ok)}")
+    T3, ttri, tbary = T3[ok], ttri[ok], tbary[ok]
+    out["T3"] = T3
+    out["T3tb"] = interp(out["Rtb"], RF, ttri, tbary)
+    out["sig"] = _signature([rn, ro, t3_path] + part_nifs)
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    np.savez_compressed(CACHE, **out)
     return out
 
 
-def _key(src, dst, pv):
-    import body_refs
-    files = body_refs.files_of(src) + body_refs.files_of(dst)
-    sig = [str(CACHE_VERSION), json.dumps(pv, sort_keys=True)]
-    for f in files:
-        st = os.stat(f)
-        sig.append(f"{os.path.normcase(f)}|{int(st.st_mtime)}|{st.st_size}")
-    return hashlib.sha1("\n".join(sig).encode("utf-8")).hexdigest()[:16]
-
-
-def load_cache(pv=None, src=None, dst=None, log=print):
-    """The HIMBO -> UBE male reference for preset values pv ({} = UBE's slider defaults); built when missing or when
-    a HIMBO / UBE file or the preset changed."""
-    pv = pv or {}
-    src = src if src is not None else sources()
-    dst = dst if dst is not None else parts()
-    path = os.path.join(env.WORK, f"field_{_key(src, dst, pv)}.npz")
-    if os.path.exists(path):
+def load_cache():
+    """The reference cache; rebuilt when it is missing or one of its source files changed (UBE / 3BA update)."""
+    rn, ro, t3_path, part_nifs = inputs()
+    want = _signature([rn, ro, t3_path] + part_nifs)
+    if os.path.exists(CACHE):
         try:
-            with np.load(path) as z:
-                return {k: z[k] for k in z.files}
-        except (OSError, ValueError):
+            with np.load(CACHE) as z:
+                ref = {k: z[k] for k in z.files}
+            if "sig" in ref and list(ref["sig"]) == list(want):
+                return ref
+        except (OSError, ValueError, KeyError):
             pass
-    R, RF = stack(src)
-    Ubase, UF = stack(dst)
-    Umale = np.vstack([at_preset(p, pv) for p in dst])
-    out = build(R, RF, Ubase, Umale, UF, log=log)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    np.savez_compressed(path, **out)
-    return out
+    return build_cache()
 
 
 # ------------------------------------------------------------------ per-outfit field

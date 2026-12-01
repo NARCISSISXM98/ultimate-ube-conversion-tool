@@ -1,4 +1,4 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
 """Copy UBE body/feet/hands bone weights onto conformed outfit shapes (Outfit Studio "Copy Bone Weights").
 
 Per outfit vertex: weights = IDW of the k nearest UBE reference vertices' weights. Close to the body
@@ -25,17 +25,13 @@ def _copy(buf):
 
 def ref_weights(refs):
     """(bone list, dense weights stacked body+feet+hands, skin-to-bone per bone, (node xform, parent) per bone)."""
-    key = tuple((r.nif, r.shape) for r in refs)
+    key = tuple(r.nif for r in refs)
     if key in _cache:
         return _cache[key]
     bones, stb, node, mats = [], {}, {}, []
-    opened = {}
-    for r in refs:
-        if r.nif not in opened:
-            opened[r.nif] = NifFile(r.nif)
-    files = [(opened[r.nif], r.shape) for r in refs]
-    for f, shape in files:
-        s = f.shape_dict[shape]
+    files = [NifFile(r.nif) for r in refs]
+    for f in files:
+        s = f.shapes[0]
         for b in s.bone_names:
             if b in stb:
                 continue
@@ -46,8 +42,8 @@ def ref_weights(refs):
             node[b] = (_copy(n.transform) if n is not None else None,
                        parent if parent and parent != f.rootNode.name else None)
     col = {b: i for i, b in enumerate(bones)}
-    for f, shape in files:
-        s = f.shape_dict[shape]
+    for f in files:
+        s = f.shapes[0]
         M = np.zeros((len(s.verts), len(bones)))
         for b, lst in s.bone_weights.items():
             for vi, w in lst:
@@ -74,10 +70,10 @@ def _shift_stb(xf, t):
 
 def copy_weights(nif_path, targets, refs, upos, log=None):
     """Rewrite bone weights of shapes `targets` in nif_path. upos = reference vertex positions (one array per ref,
-    same order as refs, at the preset). Returns {shape: (verts fully UBE-weighted, verts blended)}."""
+    same order as refs, e.g. heel-posed feet). Returns {shape: (verts fully UBE-weighted, verts blended)}."""
     bones, UW, stb, node = ref_weights(refs)
     U = np.vstack(upos)
-    ref_set = set(bones)
+    ube_set = set(bones)
     # HDT-SMP: a bone the physics XML does not know is created as a free rigid body and falls to the floor
     # (see smp_check.py), so shapes of a nif with an SMP XML may only keep the bones the author gave them.
     smp = has_smp(nif_path)
@@ -137,7 +133,7 @@ def copy_weights(nif_path, targets, refs, upos, log=None):
         w /= w.sum(1, keepdims=True)
         C = np.zeros_like(O)
         C[:, [col[b] for b in bones]] = (UW[I] * w[..., None]).sum(1)
-        custom = [col[b] for b in old_bones if b not in ref_set]
+        custom = [col[b] for b in old_bones if b not in ube_set]
         keep = np.clip(O[:, custom].sum(1), 0, 1) if custom else np.zeros(len(P))
         body_old = O.copy()
         body_old[:, custom] = 0

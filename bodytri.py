@@ -1,4 +1,4 @@
-# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
+# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
 """BODYTRI: the NiStringExtraData that tells RaceMenu (and so OBody / any body-morph mod) which .tri morph file
 belongs to a shape. RaceMenu reads the FIRST BODYTRI of a shape.
 
@@ -64,7 +64,7 @@ def fix_built(path, save=True):
     for ents in by_owner.values():
         if len(ents) < 2:
             continue
-        good = next((e for e in reversed(ents) if (e[4] or "").lower().startswith(("!ubem\\", "!ube\\"))), ents[-1])
+        good = next((e for e in reversed(ents) if (e[4] or "").lower().startswith("!ube\\")), ents[-1])
         for _owner, ref, _ni, vi, val in ents:
             if vi != good[3]:
                 struct.pack_into("<i", n.buf, n.block_ofs[ref] + 4, good[3])
