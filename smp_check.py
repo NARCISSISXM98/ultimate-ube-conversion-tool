@@ -1,4 +1,4 @@
-# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
+# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
 """HDT-SMP safety check for converted outfits.
 
 An SMP physics XML is read top to bottom. A bone that a <per-vertex-shape>/<per-triangle-shape> is skinned to
@@ -7,7 +7,7 @@ the default mass before their cloth bones, so an undeclared bone becomes a free 
 floor - dragging the real skeleton bone with it (head on the ground, legs melting into pillars).
 The converter must therefore never add bones to shapes of a nif that carries an SMP XML.
 
-  python smp_check.py [--filter TEXT]     scan the "UBE Auto" projects, list bones that would fall
+  python smp_check.py [--filter TEXT]     scan the "UBE Male Auto" projects, list bones that would fall
 """
 import os
 import re
@@ -84,17 +84,92 @@ def falling(xml_text, shape_bones):
     return [(s, b) for s, b in auto if b not in held]
 
 
+def moving_bones(xml_text, shape_bones, body_bones=()):
+    """Bones the physics moves away from the body: the XML gives them mass (declared, or created with the default
+    mass when a shape is skinned to them undeclared) and the body is not skinned to them (skirt, frill, cape, tail
+    bones; breast / butt bones the body jiggles on too do not count). None if the XML cannot be read."""
+    body_bones = set(body_bones)
+    try:
+        root = ET.fromstring(re.sub(r"<\?xml[^>]*\?>", "", xml_text, count=1).strip())
+    except ET.ParseError:
+        return None
+    default, templates, mass = 0.0, {}, {}
+
+    def own_mass(el, base):
+        m = el.find("mass")
+        try:
+            return float(m.text) if m is not None and m.text else base
+        except ValueError:
+            return base
+
+    def walk(parent):
+        nonlocal default
+        for el in parent:
+            if el.tag == "bone-default":
+                base = templates.get(el.get("extends"), default)
+                if el.get("name"):
+                    templates[el.get("name")] = own_mass(el, base)
+                else:
+                    default = own_mass(el, base)
+            elif el.tag == "bone" and el.get("name") and el.get("name") not in mass:
+                mass[el.get("name")] = own_mass(el, templates.get(el.get("template"), default))
+            elif el.tag in SHAPES:
+                for b in shape_bones.get(el.get("name"), ()):
+                    mass.setdefault(b, default)
+            elif el.tag == "constraint-group":
+                walk(el)
+
+    walk(root)
+    return {b for b, m in mass.items() if m > 0 and b not in body_bones}
+
+
+def moving_bones_of(nif_path, resolver, body_shape=None):
+    """The bones of a nif that its HDT-SMP XML moves away from the body shape (set() without SMP; None when it has
+    SMP but the XML is not readable)."""
+    if xml_rel(nif_path) is None:
+        return set()
+    from nifly_env import NifFile
+    text = read_xml(nif_path, resolver)
+    if text is None:
+        return None
+    shapes = {s.name: list(s.bone_names) for s in NifFile(nif_path).shapes}
+    return moving_bones(text, shapes, shapes.get(body_shape, ()))
+
+
+def read_xml(nif_path, resolver):
+    """Text of the nif's HDT-SMP XML, or None (no SMP, or the XML is packed / missing)."""
+    rel = xml_rel(nif_path)
+    if rel is None:
+        return None
+    kind, src = resolver.resolve(rel)
+    if kind != "loose":
+        import env                       # the XML may sit outside meshes (SKSE\Plugins\hdtSkinnedMeshConfigs\...)
+        src = env.find(rel)
+        if not src:
+            return None
+    with open(src, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def shape_tags(xml_text):
+    """{name: [tags]} of the <per-vertex-shape>/<per-triangle-shape> entries (empty when unreadable)."""
+    try:
+        root = ET.fromstring(re.sub(r"<\?xml[^>]*\?>", "", xml_text or "", count=1).strip())
+    except ET.ParseError:
+        return {}
+    return {el.get("name"): [(t.text or "").strip() for t in el.findall("tag")]
+            for el in root.iter() if el.tag in SHAPES and el.get("name")}
+
+
 def check_nif(nif_path, resolver):
     """None = no SMP; else (xml rel path, [(shape, bone)] or None if the XML is missing/unreadable)."""
     rel = xml_rel(nif_path)
     if rel is None:
         return None
     from nifly_env import NifFile
-    kind, src = resolver.resolve(rel)
-    if kind != "loose":
+    text = read_xml(nif_path, resolver)
+    if text is None:
         return rel, None
-    with open(src, encoding="utf-8", errors="replace") as f:
-        text = f.read()
     nif = NifFile(nif_path)
     return rel, falling(text, {s.name: list(s.bone_names) for s in nif.shapes})
 
@@ -108,7 +183,7 @@ def main():
     base = os.path.join(make_projects.BS, "ShapeData")
     res = resolve_mesh.Resolver()
     smp = bad = unknown = 0
-    for d in sorted(glob.glob(os.path.join(base, "UBE Auto - *"))):
+    for d in sorted(glob.glob(os.path.join(base, "UBE Male Auto - *"))):
         if flt not in d.lower():
             continue
         for nif in glob.glob(os.path.join(d, "*.nif")):

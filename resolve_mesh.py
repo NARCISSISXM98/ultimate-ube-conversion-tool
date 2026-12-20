@@ -1,4 +1,4 @@
-# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
+# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
 """Find which file the game actually uses for a mesh path (the MO2 profile picked in env.py).
 
 Loose files (overwrite, then mods by modlist priority, then the game's Data folder) beat BSAs; between BSAs the one
@@ -65,7 +65,7 @@ def _rank(lo, stem):
 class Resolver:
     def __init__(self):
         self.mods = enabled_mods()
-        self.dirs = [env.OVERWRITE] + [os.path.join(env.MODS, m) for m in self.mods] + [env.DATA]
+        self.dirs = env.dirs_with("meshes")      # a mod without a meshes folder cannot hold a loose mesh
         self._bsa_index = None
 
     def loose(self, rel):

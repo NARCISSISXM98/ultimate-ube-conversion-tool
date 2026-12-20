@@ -1,10 +1,10 @@
-# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
+# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
 """One merged UBE patch for every outfit mod the Tailor patches: "UBE Tailor.esp" (then "UBE Tailor 2.esp", ...
 when a file would pass MAX_MASTERS masters or 2048 new records, the ESL limit).
 
 The file is rebuilt from the source plugins every time, so it always matches what is installed. Per outfit mod:
   * a UBE copy of each armor addon: race = UBE, body slot 32 also gets slot 53, model = the converted
-    meshes\\!UBE mesh once one exists (same rule as repoint_armas.py);
+    meshes\\!UBEM mesh (male model, MOD2) once one exists (same rule as repoint_armas.py);
   * an override of the armor that lists those copies first, so UBE races pick them.
 Every form id copied from a source plugin is renumbered to the merged file's master list.
 Which mods are in it, and the object ids of the copies (kept the same between rebuilds), live in
@@ -22,12 +22,14 @@ import tailor_core as tc
 import env
 from plugin_lib import enabled_plugins, plugin_locations, read_plugin, subrecords, zstr
 
-BASE = "UBE Tailor"
+BASE = "UBE Male Tailor"
 STATE = os.path.join(env.WORK, "tailor_patch.json") if env.WORK else None
 MAX_MASTERS = 250                      # the game allows 254 (ESL masters count too); keep a margin
 FIRST_ID, LAST_ID = 0x800, 0xFFF       # ESL object id range
+HEDR_VERSION = 1.70                    # 1.70, not 1.71: SE 1.5.97 needs 1.70 (1.71 is only for AE 1.6.1130+);
+                                       # 1.71 is only needed for ESL ids below 0x800, and we never use those
 LOCALIZED = 0x80
-FILE_RX = re.compile(r"^UBE Tailor( \d+)?\.esp$", re.I)
+FILE_RX = re.compile(r"^UBE Male Tailor( \d+)?\.esp$", re.I)
 
 ARMA_FIDS = {b"NAM0", b"NAM1", b"NAM2", b"NAM3", b"SNDD", b"ONAM"}
 ARMO_FIDS = {b"EITM", b"YNAM", b"ZNAM", b"ETYP", b"BIDS", b"BAMT", b"RNAM", b"TNAM", b"MODL"}
@@ -42,6 +44,31 @@ def merged_files():
     if not os.path.isdir(mp.MOD):
         return []
     return sorted(f for f in os.listdir(mp.MOD) if FILE_RX.match(f))
+
+
+def ensure_plugin():
+    """Make the output mod and an empty UBE Male Tailor.esp when there is none yet, so MO2 lists both from the first
+    start: the user ticks them once (F5 in MO2), the Tailor fills the plugin when outfits are converted.
+    True if it made them now."""
+    if merged_files():
+        return False
+    os.makedirs(mp.MOD, exist_ok=True)
+    tes4 = tc._sub(b"HEDR", struct.pack("<fiI", HEDR_VERSION, 0, FIRST_ID))
+    tes4 += tc._sub(b"CNAM", b"Ultimate UBE Conversion Tool\0")
+    tes4 += tc._sub(b"SNAM", b"UBE male versions of armor, made by the Ultimate UBE Conversion Tool (based on UBE "
+                             b"Tailor by Desertravel). Empty until armor is converted; the tool rebuilds this file.\0")
+    with open(os.path.join(mp.MOD, file_name(0)), "wb") as f:
+        f.write(struct.pack("<4sIIIIHH", b"TES4", len(tes4), 0x200, 0, 0, 44, 0) + tes4)
+    return True
+
+
+def mo2_status():
+    """What MO2 must have for the game and BodySlide to see the Tailor's work: {mod: output mod enabled,
+    unticked: merged files not ticked, files: merged files, mo2: MO2 is running}."""
+    files = merged_files()
+    on = {p.lower() for p in enabled_plugins()}
+    return {"mod": env.output_mod_enabled(), "unticked": [f for f in files if f.lower() not in on], "files": files,
+            "mo2": env.mo2_running()}
 
 
 def load_state():
@@ -79,6 +106,53 @@ def load_order():
     for name in env.load_order():
         pos.setdefault(name, len(pos))
     return pos
+
+
+# ---------------------------------------------------------------- form id renumbering
+def undone_by_later():
+    """{plugin: armors} - enabled plugins loading after a UBE Male Tailor file that override armors of the patch without
+    its UBE armor addons, so UBE characters see nothing of them. A load order sorter (LOOT, MO2's Sort) put a
+    Synthesis patch between the Tailor's files and 561 armors went invisible. Only plugins below the first of our
+    files are read, so this is quick."""
+    files = {f.lower() for f in merged_files()}
+    lo = load_order()
+    mine_pos = [lo[f] for f in files if f in lo]
+    if not mine_pos:
+        return {}
+    loc = plugin_locations()
+    on = {p.lower() for p in enabled_plugins()}
+
+    def armors(low):
+        try:
+            ms, recs = read_plugin(loc[low], {b"ARMO"})
+        except (OSError, ValueError, struct.error, KeyError):
+            return {}
+        ml = [m.lower() for m in ms]
+        out = {}
+        for sig, fid, d, _fl in recs:
+            i = fid >> 24
+            mods = set()
+            for t, x in subrecords(d):
+                if t == b"MODL" and len(x) == 4:
+                    f = struct.unpack("<I", x)[0]
+                    mods.add(((ml[f >> 24] if f >> 24 < len(ml) else low), f & 0xFFFFFF))
+            out[((ml[i] if i < len(ml) else low), fid & 0xFFFFFF)] = mods
+        return out
+    mine = {}                                   # armor -> (position of our last file with it, our UBE addons)
+    for f in sorted(files, key=lambda x: lo.get(x, -1)):
+        if f in lo and f in loc:
+            for k, mods in armors(f).items():
+                mine[k] = (lo[f], {m for m in mods if m[0] in files})
+    last = {}                                   # armor -> (position, plugin, addons) of the last plugin after ours
+    for p in sorted((p for p in on if p not in files and lo.get(p, -1) > min(mine_pos) and p in loc), key=lo.get):
+        for k, mods in armors(p).items():
+            if k in mine and lo[p] > mine[k][0]:
+                last[k] = (lo[p], p, mods)
+    out = {}
+    for k, (_pos, p, mods) in last.items():
+        if mine[k][1] and not mine[k][1] & mods:
+            out[p] = out.get(p, 0) + 1
+    return out
 
 
 # ---------------------------------------------------------------- form id renumbering
@@ -163,6 +237,135 @@ def remap_vmad(x, R):
     return bytes(b)
 
 
+_SHAPES = {}
+NAMES_CACHE = os.path.join(env.WORK, "tailor_shapes.json") if env.WORK else None
+
+
+def _shape_names(f):
+    """Shape names, in order, of a nif. Kept on disk by file time and size (tailor_shapes.json), so a start of the
+    Tailor does not open thousands of meshes again; save_shape_names() writes what is new."""
+    names = _SHAPES.get("names")
+    if names is None:
+        names = _SHAPES["names"] = {}
+        try:
+            with open(NAMES_CACHE, encoding="utf-8") as fh:
+                names.update(json.load(fh))
+        except (OSError, ValueError, TypeError):
+            pass
+    st = os.stat(f)
+    key = os.path.normcase(f)
+    hit = names.get(key)
+    if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        return hit[2]
+    from nifly_env import NifFile
+    names[key] = [st.st_mtime_ns, st.st_size, [sh.name for sh in NifFile(f).shapes]]
+    _SHAPES["dirty"] = True
+    return names[key][2]
+
+
+def save_shape_names():
+    if not (_SHAPES.get("dirty") and NAMES_CACHE):
+        return
+    try:
+        with open(NAMES_CACHE + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(_SHAPES["names"], fh)
+        os.replace(NAMES_CACHE + ".tmp", NAMES_CACHE)
+        _SHAPES["dirty"] = False
+    except OSError:
+        pass                                        # only a cache: the next start reads the meshes again
+
+
+def built_shapes(path, prefix=None):
+    """Shape names, in order, of the UBE mesh meshes/<prefix>/<path> as the game loads it (the highest priority
+    loose file), or None. prefix: this tool's male mesh folder (env.MESH_PREFIX, !UBEM) unless given."""
+    prefix = prefix or env.MESH_PREFIX
+    look = getattr(env, "dirs_with", None)
+    for d in (look(os.path.join("meshes", prefix)) if look else env.loose_dirs()):
+        f = os.path.join(d, "meshes", prefix, path)
+        if os.path.isfile(f):
+            try:
+                return _shape_names(f)
+            except Exception:
+                return None
+    return None
+
+
+def source_shapes(path):
+    """Shape names, in order, of the armor's own (HIMBO / vanilla) mesh: the Tailor's copy of it, else the game's file."""
+    cands = [os.path.join(mp.WORK, "meshes", path)] if mp.WORK else []
+    if not any(os.path.isfile(f) for f in cands):
+        try:
+            if "res" not in _SHAPES:
+                _SHAPES["res"] = tc.Resolver()
+            kind, f = _SHAPES["res"].resolve(path)
+            if kind == "loose":
+                cands.append(f)
+        except Exception:
+            pass
+    for f in cands:
+        if os.path.isfile(f):
+            try:
+                return _shape_names(f)
+            except Exception:
+                continue
+    return None
+
+
+UBE_PARTS = {"BaseShape", "Feet", "Hands"}           # the UBE reference shapes, exactly as named
+
+
+def _ube_parts():
+    """UBE_PARTS plus the shape names of the UBE male body / hands / feet this tool really adds (read from UBE's male
+    BodySlide sets once; the fixed names alone if they cannot be read)."""
+    if "parts" not in _SHAPES:
+        names = set(UBE_PARTS)
+        try:
+            names |= {r.shape for r in mp.load_refs()}
+        except Exception:
+            pass
+        _SHAPES["parts"] = names
+    return _SHAPES["parts"]
+
+
+def reindex_alt(x, names, old=None):
+    """Alternate textures (MO2S, MO3S...) with each entry's 3D index set to where its shape is in the UBE mesh. The game
+    finds the shape by that index, and a converted mesh lists its shapes in another order (the old 3BA body shapes
+    are gone, the UBE body is added), so the colour variants of an outfit landed on the wrong shapes: dress texture
+    on the body, metal on the lace ([COCO] Mysterious Mage). The game goes by the index alone (authors often leave
+    a wrong name), so with the outfit's own mesh (old) the shape is the one at that index there; without it, the one
+    with the entry's name. Entries whose shape is not in the UBE mesh stay as they are."""
+    if not names or len(x) < 4:
+        return x
+    n = struct.unpack_from("<I", x, 0)[0]
+    o, out = 4, [x[:4]]
+    low = [m.lower() for m in names]
+    parts = _ube_parts()
+    try:
+        for _ in range(n):
+            ln = struct.unpack_from("<I", x, o)[0]
+            name = x[o + 4:o + 4 + ln]
+            tx, idx = struct.unpack_from("<Ii", x, o + 4 + ln)
+            own = name.decode("cp1252", "replace").rstrip("\0").lower()
+            was = old[idx].lower() if old and 0 <= idx < len(old) else None   # where the game showed it before
+            nm = was if was in low else own
+            if 0 <= idx < len(names) and names[idx].lower() == nm:
+                pass                                    # already right (the game ignores case)
+            elif nm in low:
+                idx = low.index(nm)
+            if 0 <= idx < len(names) and names[idx] in parts:
+                # never on the UBE body / feet / hands the Tailor added (they keep the skin): the outfit shape with
+                # the entry's own name if there is one, else the entry goes
+                alt = [k for k, m in enumerate(low) if m == own and names[k] not in parts]
+                idx = alt[0] if alt else -1
+            if idx >= 0:
+                out.append(x[o:o + 4 + ln] + struct.pack("<Ii", tx, idx))
+            o += 12 + ln
+    except struct.error:
+        return x
+    out[0] = struct.pack("<I", len(out) - 1)
+    return b"".join(out) + x[o:]
+
+
 def remap_sub(t, x, R, fids):
     if t in fids and len(x) == 4:
         return _u32(x, R)
@@ -175,6 +378,18 @@ def remap_sub(t, x, R, fids):
     if t == b"VMAD":
         return remap_vmad(x, R)
     return x
+
+
+def _converted_path(path, key, converted):
+    """The meshes\\!UBEM-relative path the armor addon should use, or None: the same path when it was converted,
+    or <path>_1.nif for a single-weight mesh (no _0/_1) whose UBE version BodySlide built with weights."""
+    if key in converted:
+        return path
+    if key.endswith(".nif") and not re.search(r"_[01]\.nif$", key):
+        k1 = key[:-4] + "_1.nif"
+        if k1 in converted:
+            return path[:-4] + "_1.nif"
+    return None
 
 
 # ---------------------------------------------------------------- records of one outfit mod
@@ -195,6 +410,12 @@ def mod_records(e, index, new_i, ids, ui, target, extra, converted):
             if a not in done:
                 data, fl = armas[a]
                 subs, subs_t = [], []
+                # colour variants (MO2S) name shapes by their index in the mesh; the UBE mesh has another order
+                m2 = next((zstr(x) for t, x in subrecords(data) if t == b"MOD2"), "")
+                k2 = m2.replace("/", "\\").lower()
+                hit2 = None if k2.startswith(env.PREFIX_KEY) else _converted_path(m2, k2, converted)
+                ube_shapes = built_shapes(hit2) if hit2 else None
+                old_shapes = source_shapes(m2.replace("/", "\\")) if ube_shapes else None
                 for t, x in subrecords(data):
                     if t == b"EDID":
                         x = zstr(x).encode("cp1252", "replace") + b"_UBE\0"
@@ -209,17 +430,21 @@ def mod_records(e, index, new_i, ids, ui, target, extra, converted):
                     elif t in (b"MO2T", b"MO3T", b"MO4T", b"MO5T"):
                         continue                        # texture hashes: optional, stale for a converted mesh, and
                                                         # in the old (form < 40) layout they crash a form-44 record
-                    elif t == b"MOD3":
+                    elif t == b"MO2S" and ube_shapes:
+                        x = reindex_alt(remap_sub(t, x, R, ARMA_FIDS), ube_shapes, old_shapes)
+                    elif t == b"MOD2":                  # the MALE model; the female one (MOD3) is left as it is
                         path = zstr(x)
                         key = path.replace("/", "\\").lower()
-                        if not key.startswith("!ube\\") and key in converted:
-                            x = ("!UBE\\" + path).encode("cp1252", "replace") + b"\0"
+                        if not key.startswith(env.PREFIX_KEY):
+                            hit = _converted_path(path, key, converted)
+                            if hit:
+                                x = (env.MESH_PREFIX + "\\" + hit).encode("cp1252", "replace") + b"\0"
                     else:
                         x = remap_sub(t, x, R, ARMA_FIDS)
                     subs.append(tc._sub(t, x))
-                    subs_t.append(t)
+                    subs_t.append((t, x))
                 # additional races go before SNDD / ONAM: the ARMA field order the game, xEdit and Mutagen expect
-                tail = next((k for k, tt in enumerate(subs_t) if tt in (b"SNDD", b"ONAM")), len(subs))
+                tail = next((k for k, (tt, _x) in enumerate(subs_t) if tt in (b"SNDD", b"ONAM")), len(subs))
                 subs[tail:tail] = [tc._sub(b"MODL", struct.pack("<I", ui << 24 | r)) for r in extra]
                 done[a] = new_i << 24 | ids[f"{e['name'].lower()}|{a:06x}"]
                 arma_body += tc._rec(b"ARMA", done[a], fl, b"".join(subs))
@@ -279,7 +504,7 @@ def override_records():
 
 
 def foreign_overrides(patch, converted, log=print):
-    """Entries for one other UBE patch: its UBE armor addons whose mesh is built as UBE (MOD3 -> !UBE) or whose body
+    """Entries for one other UBE patch: its UBE armor addons whose male mesh is built as UBE (MOD2 -> !UBEM) or whose body
     piece clashes on slot 53 with the outfit's own slot-53 piece. Returns [dict(key, ms, name, data, flags, new,
     masters)] - masters = the plugins the record refers to (only those become masters of UBE Tailor.esp)."""
     found = [f for f in tc.foreign_armas() if f["patch"].lower() == patch.lower()]
@@ -291,13 +516,17 @@ def foreign_overrides(patch, converted, log=print):
         if src not in s53:
             s53[src] = tc.slot53_models(loc[src]) if src in loc else set()
         subs, changed = [], False
-        m3 = next((zstr(x) for t, x in subrecords(f["data"]) if t == b"MOD3"), "")
-        key = m3.replace("/", "\\").lower()
+        m2 = next((zstr(x) for t, x in subrecords(f["data"]) if t == b"MOD2"), "")
+        key = m2.replace("/", "\\").lower()
         for t, x in subrecords(f["data"]):
-            if t == b"MOD3" and not key.startswith("!ube\\") and key in converted:
-                x = ("!UBE\\" + m3).encode("cp1252", "replace") + b"\0"
+            if t == b"MOD2" and not key.startswith(env.PREFIX_KEY) and _converted_path(m2, key, converted):
+                x = (env.MESH_PREFIX + "\\" + _converted_path(m2, key, converted)).encode("cp1252", "replace") + b"\0"
                 changed = True
-            elif t in (b"BOD2", b"BODT") and key.replace("!ube\\", "", 1) in s53[src]:
+            elif t == b"MO2S" and not key.startswith(env.PREFIX_KEY) and _converted_path(m2, key, converted):
+                y = reindex_alt(x, built_shapes(_converted_path(m2, key, converted)), source_shapes(m2.replace("/", "\\")))
+                changed |= y != x
+                x = y
+            elif t in (b"BOD2", b"BODT") and key.replace(env.PREFIX_KEY, "", 1) in s53[src]:
                 f0 = struct.unpack_from("<I", x)[0]
                 if f0 & 4 and f0 & 1 << 23:
                     x = struct.pack("<I", f0 & ~(1 << 23)) + x[4:]
@@ -345,7 +574,8 @@ def build(add=(), exclude=(), log=print, add_foreign=()):
     loc = plugin_locations()
     enabled = {p.lower() for p in enabled_plugins()}
     for n in tc.partly_covered(aware):          # pieces another UBE patch left out (a veil, a wig) come along
-        if n.lower() in enabled and n.lower() not in (p.lower() for p in order):
+        if n.lower() in enabled and n.lower() not in (p.lower() for p in order) and n.lower() in loc \
+                and tc.patchable(loc[n.lower()], n, cov):   # only when something is really left out
             order.append(n)
             log(f"   {n}: its UBE patch leaves pieces out - those are added here")
     target, extra = tc.ube_races()
@@ -441,7 +671,7 @@ def build(add=(), exclude=(), log=print, add_foreign=()):
             arma_body += b
             n_armo += c
             n_arma += d
-        tes4 = tc._sub(b"HEDR", struct.pack("<fiI", 1.71, n_armo + n_arma + 2, max(ids.values(), default=FIRST_ID - 1) + 1))
+        tes4 = tc._sub(b"HEDR", struct.pack("<fiI", HEDR_VERSION, n_armo + n_arma + 2, max(ids.values(), default=FIRST_ID - 1) + 1))
         tes4 += tc._sub(b"CNAM", b"UBE Tailor\0")
         tes4 += tc._sub(b"SNAM", b"UBE versions of outfits, made by UBE Tailor (by Desertravel). The tool rebuilds this file; "
                                  b"do not edit it by hand.\0")
@@ -465,7 +695,46 @@ def build(add=(), exclude=(), log=print, add_foreign=()):
     st["foreign"] = forder
     st["ids"] = new_ids
     save_state(st)
+    save_shape_names()
     return result
+
+
+def old_format_files():
+    """Our patch plugins that an older version wrote with header 1.71: they also stamped records of old plugins as
+    form version 44 (a crash at game start on SE 1.5.97). Rebuilding writes them anew."""
+    out = []
+    for f in merged_files():
+        try:
+            with open(os.path.join(mp.MOD, f), "rb") as fh:
+                h = fh.read(36)
+            if h[:4] == b"TES4" and h[24:28] == b"HEDR" and struct.unpack_from("<f", h, 30)[0] > 1.705:
+                out.append(f)
+        except (OSError, struct.error):
+            pass
+    return out
+
+
+def _dependents(lines, ours):
+    """The lines (plugins.txt / loadorder.txt) whose plugin has one of `ours` (lower case) as a master, directly or
+    through another such plugin, in their order."""
+    loc = plugin_locations()
+    need, out = set(ours), []
+    changed = True
+    while changed:
+        changed = False
+        for ln in lines:
+            low = ln.strip().lstrip("*").lower()
+            if not low or ln in out or low.startswith("#") or low not in loc:
+                continue
+            try:
+                masters = tes4_info(loc[low])[2]
+            except (OSError, ValueError, struct.error):
+                continue
+            if any(m.lower() in need for m in masters):
+                out.append(ln)
+                need.add(low)
+                changed = True
+    return [ln for ln in lines if ln in out]
 
 
 def place_in_load_order(files, drop=()):
@@ -485,7 +754,11 @@ def place_in_load_order(files, drop=()):
         nl = "\r\n" if b"\r\n" in raw else "\n"
         lines = raw.decode("utf-8", "replace").splitlines()
         keep = [ln for ln in lines if ln.strip().lstrip("*").lower() not in ours]
-        keep += [prefix + f for f in files]
+        # a plugin with one of ours as master must stay after it, or the game crashes at start: the other tool's
+        # patch ("UBE Male Tailor.esp" overrides addons of "UBE Tailor.esp", and the other way round), or any patch
+        # made on top of ours. Those go after our files, in their own order.
+        dep = _dependents(keep, ours)
+        keep = [ln for ln in keep if ln not in dep] + [prefix + f for f in files] + dep
         if keep == lines:
             continue
         env.backup(p)

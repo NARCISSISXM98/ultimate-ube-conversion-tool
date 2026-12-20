@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.4.0-beta (2026-12-20) - UBE Tailor 0.9.5 merged in (female AIO 0.12.0-beta)
+Both pipelines were forked from UBE Tailor 0.9.1-beta. Desertravel's fixes and features from 0.9.2 to 0.9.5 are
+now in both, adapted where the male pipeline works differently.
+
+Upgrading: open the tool once and run the Health check (it opens by itself when something needs fixing). It
+reports patch plugins written by an older version and Fix all rebuilds them - the crash fix below only takes effect
+in a rebuilt patch. A one-time check marks pieces converted before as current when the new method leaves them the
+same, so only pieces with metal or one-bone parts are listed for converting again.
+
+Crash at game start on Skyrim SE 1.5.97 (both pipelines):
+- The patch plugins (UBE Tailor*.esp, UBE Male Tailor*.esp) are written with header version 1.70 instead of 1.71.
+  1.71 is the plugin format of AE 1.6.1130 and newer.
+- Copied armor addons keep the form version of the plugin they come from. Records of old plugins (form version
+  below 40, never re-saved for SE) were marked 44 but kept their old field layout - a crash while the game loads
+  the patch ("Loading Files ... (UBE Tailor 3.esp)"). Stripping the texture hashes fixed only part of it.
+- Rebuilding one tool's patch moved its plugins to the bottom of the load order, below the other tool's patch
+  that has them as a master (UBE Male Tailor.esp overrides addons of UBE Tailor.esp, or the other way round). A
+  plugin above its master crashes the game at start. Plugins with one of ours as master now move along after it.
+- Health check: patch plugins written by an older version are reported, and Fix all rebuilds them.
+
+Male (vanilla / SOS / SAM / HIMBO -> UBE male):
+- The New Gentleman, Schlongs of Skyrim and their addons are never touched. Their genital addons were taken for
+  armor: copied into the patch and converted.
+- Works next to UBE Tailor 0.9.4+ and the female tool: their UBE copies give men the converted female model, and
+  each such piece was taken for a male UBE mesh from another mod ("Native UBE") and never converted. The tool now
+  reads the male model and male colour variants of the outfit's own addon behind the copy and converts that.
+- Colour variants (alternate textures) point at the right parts of the built UBE mesh. The UBE body parts added
+  to each piece changed the shape order, so variant textures landed on the wrong parts.
+- Conversion method 5: rings, amulets and other pieces their author tied to one bone keep that bone; metal parts
+  (anything with a shine map) move as solid pieces with the body sliders and get steady weights, so steel plate no
+  longer takes a muscle preset's abs and veins; the hidden old body loses its shader, so BodySlide 6's own Fix
+  Clipping slider fits the armor to the UBE body.
+- Skyrim LE meshes are ported to SE in the work folder (the mod's own file is never touched) instead of failing.
+
+Female (vanilla -> CBBE 3BA -> UBE female) gets all of UBE Tailor 0.9.5, as conversion method 6:
+- Fix clipping hides the body under the outfit for the presets you pick, keeps it where an opening shows it
+  (under a skirt, at a neckline), and leaves cloth that physics moves alone.
+- HDT-SMP skirts and capes collide with the UBE body; outfits without a collision body get one.
+- Body pieces take the slots UBE needs (32 + 53, thigh pieces to a free slot), TNG's revealing list is filled,
+  corset squeeze sliders and BodySlide add-on sliders carry over, hand-made UBE projects win over converted ones,
+  UBE men get the converted female model.
+- Rings and metal parts as for the male pipeline; Skyrim LE meshes are ported.
+
+Both pipelines:
+- Workers can change while a run goes on: more start at once, fewer finish their piece and close.
+- A piece whose conversion crashed inside the mesh library is tried again at the end, in a fresh process.
+- Convert shows progress while the source meshes are copied, and Stop works there.
+- Right-click a piece: Fix clipping for it, its outfit or its whole mod, or open it in Outfit Studio. Pieces you
+  save in Outfit Studio are marked "edited by hand", and Fix clipping, Re-convert and Fix all leave them alone.
+  (This also fixes UBE Tailor 0.9.5, where a function defined twice broke the hand-edit tracking.)
+- Copy report (next to Guide) puts versions, the list, the health check and the log end on the clipboard for a
+  bug report.
+- BodySlide 6 is found (BodySlide.exe, OutfitStudio.exe), the game version is read (SE / AE), and outfit plugins
+  in the old LE format are marked in the list.
+- The tool no longer stops at start on non-English Windows.
+- First start makes the output mod with an empty patch plugin, so MO2 lists both at once. While MO2 is open, a bar
+  says what to tick instead of editing MO2's lists.
+- Health check: plugins loading after the patch that undo its UBE addons (a sorted Synthesis patch hid hundreds of
+  armors); pieces built as one mesh count as built.
+- New outfits window: Tick shown / Clear / Cancel and a counter; mods you already converted stay ticked and first.
+- An outfit another UBE patch covers is only added to ours when that patch really leaves pieces out (it was added,
+  and logged as "leaves pieces out", for every such outfit).
+
+Known limitation: Fix clipping reads every skinned shape through its skin transform. For the rare piece whose
+transform the fitter found stale and ignored, Fix clipping measures it in the wrong place; check such pieces in
+BodySlide, or leave them out of Fix clipping.
+
+Not taken into the male pipeline on purpose: UBE Tailor's female-body features (vulva and thigh slots, TNG
+revealing list, corset squeeze, the female SMP collision body) and its hand-made project detection. A hand-made
+female UBE armor often uses the same mesh path as the male model, and the male conversion is still needed.
+
 ## 0.3.5-beta (2026-11-30)
 - Smaller download: the release no longer ships unused parts of Python, numpy, scipy and PyNifly. scipy is now
   used only for its fast nearest-point search (cKDTree), loaded without the rest of scipy, so its 20 MB

@@ -1,11 +1,11 @@
-# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
+# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
 """Where everything is: the Mod Organizer 2 modpack the user picked, and the tool's own folders.
 
 The user picks the folder of their modpack once (the folder with ModOrganizer.exe / ModOrganizer.ini); the rest
 is read from ModOrganizer.ini: game folder, profile, mods, overwrite. Works for portable instances (ini next to the
 exe, e.g. Wabbajack lists) and global ones (ini in %LOCALAPPDATA%\\ModOrganizer\\<name>).
 
-Settings: %LOCALAPPDATA%\\UBE Tailor\\settings.json (or the folder in the UBE_TAILOR_HOME environment variable).
+Settings: %LOCALAPPDATA%\\UBE Male Tailor\\settings.json (or the folder in the UBE_MALE_TAILOR_HOME environment variable).
 The other modules read the paths below at import time; after the modpack changes the program restarts.
 """
 import configparser
@@ -14,14 +14,18 @@ import hashlib
 import json
 import os
 import re
+import struct
 
 TOOL = os.path.dirname(os.path.abspath(__file__))
-HOME = os.environ.get("UBE_TAILOR_HOME") or os.path.join(
-    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "UBE Tailor")
+HOME = os.environ.get("UBE_MALE_TAILOR_HOME") or os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "UBE Male Tailor")
 SETTINGS = os.path.join(HOME, "settings.json")
-OUTPUT_MOD_NAME = "UBE Tailor Output"
+OUTPUT_MOD_NAME = "UBE Male Tailor Output"
 AUTHOR = "vanilla -> HIMBO / CBBE -> UBE, all in one"   # tagline shown in the window (credits: CREDITS.md)
-VERSION = "0.11.2-beta"
+VERSION = "0.4.0-beta"
+# converted male meshes live in their own folder, so they never collide with female !UBE conversions
+MESH_PREFIX = "!UBEM"
+PREFIX_KEY = MESH_PREFIX.lower() + "\\"
 GAMES = ("Skyrim Special Edition",)
 GLOBAL_INSTANCES = os.path.join(os.environ.get("LOCALAPPDATA") or "", "ModOrganizer")
 
@@ -81,7 +85,7 @@ def problems(L):
     """What is wrong with this modpack for the tool (empty list = fine)."""
     out = []
     if L["game_name"] and L["game_name"] not in GAMES:
-        out.append(f"This modpack is for '{L['game_name']}'. UBE Tailor works with Skyrim Special Edition only.")
+        out.append(f"This modpack is for '{L['game_name']}'. UBE Male Tailor works with Skyrim Special Edition only.")
     if not L["data"] or not os.path.isdir(L["data"]):
         out.append(f"Game folder not found: {L['game'] or '(not set in ModOrganizer.ini)'}")
     if not os.path.isdir(L["mods"]):
@@ -182,21 +186,36 @@ else:
 
 def need_ready():
     if not READY:
-        raise RuntimeError("No modpack chosen yet. Start UBE Tailor and pick your Mod Organizer 2 folder.")
+        raise RuntimeError("No modpack chosen yet. Start UBE Male Tailor and pick your Mod Organizer 2 folder.")
 
 
 # ---------------------------------------------------------------- the modpack's virtual file system
+_ML = {}
+
+
+def _modlist():
+    """modlist.txt, read again only when the file changes (the patch build asks for the mod folders per mesh)."""
+    p = os.path.join(PROFILE, "modlist.txt")
+    st = os.stat(p)
+    key = (os.path.normcase(p), st.st_mtime_ns, st.st_size)
+    if _ML.get("key") != key:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            mods = [ln[1:].rstrip("\r\n") for ln in f if ln.startswith("+") and not ln.rstrip().endswith("_separator")]
+        _ML.clear()
+        _ML.update(key=key, mods=mods, dirs=[OVERWRITE] + [os.path.join(MODS, m) for m in mods] + [DATA], has={})
+    return _ML
+
+
 def enabled_mods():
     """Enabled mods, highest priority first (modlist.txt lists the highest priority first)."""
-    with open(os.path.join(PROFILE, "modlist.txt"), encoding="utf-8", errors="replace") as f:
-        return [ln[1:].rstrip("\r\n") for ln in f if ln.startswith("+") and not ln.rstrip().endswith("_separator")]
+    return list(_modlist()["mods"])
 
 
 def _hidden(name):
-    """Tests only: UBE_TAILOR_HIDE_PLUGINS="a*.esp;b.esp" makes the tool act as if those plugins were not
+    """Tests only: UBE_MALE_TAILOR_HIDE_PLUGINS="a*.esp;b.esp" makes the tool act as if those plugins were not
     enabled (to try a modpack as if it had no UBE patches yet)."""
     import fnmatch
-    pats = [p.strip().lower() for p in os.environ.get("UBE_TAILOR_HIDE_PLUGINS", "").split(";") if p.strip()]
+    pats = [p.strip().lower() for p in os.environ.get("UBE_MALE_TAILOR_HIDE_PLUGINS", "").split(";") if p.strip()]
     return any(fnmatch.fnmatch(name.lower(), p) for p in pats)
 
 
@@ -221,7 +240,19 @@ def load_order():
 
 def loose_dirs():
     """Folders whose files the game sees, highest priority first (overwrite, mods, then the game's Data)."""
-    return [OVERWRITE] + [os.path.join(MODS, m) for m in enabled_mods()] + [DATA]
+    return list(_modlist()["dirs"])
+
+
+def dirs_with(sub):
+    """loose_dirs() that have the folder sub (e.g. "meshes"): only they can hold a file under it, so lookups skip
+    the rest (a modpack has 2000+ mods, a few hundred with meshes, about ten with meshes/!UBE). Looked at again
+    at most every 20 s, so a folder BodySlide or MO2 makes meanwhile is found."""
+    import time
+    ml = _modlist()
+    hit = ml["has"].get(sub.lower())
+    if hit is None or time.time() - hit[0] > 20:
+        hit = ml["has"][sub.lower()] = (time.time(), [d for d in ml["dirs"] if os.path.isdir(os.path.join(d, sub))])
+    return list(hit[1])
 
 
 def find(rel, dirs=None):
@@ -277,11 +308,12 @@ def inside_mo2():
 
 def can_edit_profile():
     """MO2 keeps the profile files in memory and writes them back, so they may only be changed while MO2 is
-    closed, or while MO2 itself is running us (it re-reads them when we exit).
-    UBE_TAILOR_READONLY_PROFILE=1 (tests) never allows it."""
-    if os.environ.get("UBE_TAILOR_READONLY_PROFILE"):
+    closed. Not even when MO2 started us: it writes its own lists again as soon as the user starts another program
+    from it (BodySlide), and our change is lost. While MO2 is open the tool asks the user to tick instead.
+    UBE_MALE_TAILOR_READONLY_PROFILE=1 (tests) never allows it."""
+    if os.environ.get("UBE_MALE_TAILOR_READONLY_PROFILE"):
         return False
-    return inside_mo2() or not mo2_running()
+    return not mo2_running()
 
 
 def enable_output_mod():
@@ -323,64 +355,11 @@ def backup(path):
 # ---------------------------------------------------------------- what the tool needs from other mods / programs
 # Found by their file names wherever they are installed (any mod name, overwrite or the game's Data folder).
 UBE_PLUGIN = "UBE_AllRace.esp"
-UBE_PARTS = (("body", 32, "UBE SE 2.0 Release Body"), ("feet", 37, "UBE SE 2.0 Release Feet"),
-             ("hands", 33, "UBE SE 2.0 Release Hands"))
-CONVERSION_REF = "3BA to UBE 2.0"                   # optional file "Conversion references" of UBE 2.0
-T3_REF = ("CBBE 3BA Reference", "CBBE 3BA Ref.nif")  # part of CBBE 3BA (3BBB)
-
-
-def find_sliderset(folder):
-    """The BodySlide project (.osp) whose SliderSet uses ShapeData folder `folder`, or None."""
-    import xml.etree.ElementTree as ET
-    dirs = bodyslide_dirs("SliderSets")
-    for d in dirs:                                  # usual name first: "<folder>.osp"
-        p = os.path.join(d, folder + ".osp")
-        if os.path.isfile(p):
-            return p
-    for d in dirs:
-        for fn in os.listdir(d):
-            if not fn.lower().endswith(".osp"):
-                continue
-            try:
-                root = ET.parse(os.path.join(d, fn)).getroot()
-            except (ET.ParseError, OSError):
-                continue
-            if any((ss.findtext("DataFolder") or "").strip() == folder for ss in root.iter("SliderSet")):
-                return os.path.join(d, fn)
-    return None
-
-
-def ube_part(folder):
-    """(nif, osd, osp) of a UBE base part (body / feet / hands); missing files are None."""
-    nif = find_shapedata(folder + ".nif", folder)
-    osd = os.path.join(os.path.dirname(nif), folder + ".osd") if nif else None
-    return nif, osd if osd and os.path.isfile(osd) else None, find_sliderset(folder)
-
-
-def conversion_ref():
-    """(nif, osd) of UBE's official '3BA to UBE 2.0' conversion reference, or (None, None)."""
-    nif = find_shapedata(CONVERSION_REF + ".nif", CONVERSION_REF)
-    if not nif:
-        for d in (S.get("refs_dir") or "", os.path.join(HOME, "refs", CONVERSION_REF)):
-            p = os.path.join(d, CONVERSION_REF + ".nif") if d else ""
-            if p and os.path.isfile(p):
-                nif = p
-                break
-    osd = nif[:-4] + ".osd" if nif else None
-    return (nif, osd) if osd and os.path.isfile(osd) else (None, None)
-
-
-def t3_ref():
-    return find_shapedata(T3_REF[1], T3_REF[0])
-
-
-# ---------------------------------------------------------------- stage 1 (vanilla -> CBBE 3BA): BodySlide lookups
+UBE_PARTS = ()                                      # (UBE Tailor's female parts: not used by the male fork)
+UBE_MALE_RX = re.compile(r"^ube\b.*\b(body|hands?|feet|foot)\b.*\bmale\b", re.I)
+HIMBO_RX = re.compile(r"himbo", re.I)
+REFIT_RX = re.compile(r"^\s*refit\s*:\s*himbo\s+vanilla\b", re.I)
 _CACHE = {}
-
-
-def reset_cache():
-    """Forget the cached BodySlide lookups (after the settings or the mod list changed)."""
-    _CACHE.clear()
 
 
 def _attr(el, name):
@@ -422,6 +401,30 @@ def _scan_sets():
     return out
 
 
+def slider_sets():
+    """{slider set name: winning .osp path} of every BodySlide project in the modpack (read once per process)."""
+    return {n: v["osp"] for n, v in _scan_sets().items()}
+
+
+def ube_male_sets():
+    """[(set name, osp)] of UBE's MALE body / hands / feet slider sets (e.g. 'UBE SE 2.0 Release Body Male'), or the
+    sets named in the settings ('ube_male_sets': [names]). The female sets are never used."""
+    sets = slider_sets()
+    want = S.get("ube_male_sets")
+    if want:
+        return [(n, sets[n]) for n in want if n in sets]
+    hits = [n for n in sets if UBE_MALE_RX.search(n) and "female" not in n.lower()]
+    hits.sort(key=lambda n: (not n.lower().startswith("ube se 2.0 release"), len(n), n.lower()))
+    out, keys = [], set()
+    for n in hits:                                  # one set per part: the plainest name wins
+        low = n.lower()
+        key = "hands" if "hand" in low else "feet" if ("feet" in low or "foot" in low) else "body"
+        if key not in keys:
+            keys.add(key)
+            out.append((n, sets[n]))
+    return out
+
+
 def _template_files():
     """Reference template definition files: every RefTemplates\\*.xml (BodySlide 4.9+, shipped by mods) and the old
     single RefTemplates.xml next to BodySlide (BodySlide 4.0 - 4.8, still present in many installs)."""
@@ -435,7 +438,108 @@ def _template_files():
     return files
 
 
-# Stage 1 builds on CBBE 3BA; the 'himbo' family is only here because the code is shared with the male fork.
+def ref_templates():
+    """[(template name, osp path, slider set name, shape name)] of the HIMBO reference templates, highest priority
+    mod first (only those are resolved; the result is kept for the life of the process)."""
+    if "templates" in _CACHE:
+        return _CACHE["templates"]
+    import xml.etree.ElementTree as ET
+    extra = (S.get("refit_template") or "").lower()
+    seen, out = set(), []
+    for path in _template_files():
+        try:
+            root = ET.parse(path).getroot()
+        except (ET.ParseError, OSError):
+            continue
+        for t in root.iter("Template"):
+            name = (t.text or "").strip()
+            hay = " ".join([name, _attr(t, "set") or "", _attr(t, "shape") or "", _attr(t, "sourceFile") or ""])
+            if not name or name.lower() in seen or not (HIMBO_RX.search(hay) or name.lower() == extra):
+                continue
+            osp = bodyslide_file(_attr(t, "sourceFile") or "")
+            if not osp:
+                continue
+            seen.add(name.lower())
+            out.append((name, osp, _attr(t, "set") or "", _attr(t, "shape") or ""))
+    _CACHE["templates"] = out
+    return out
+
+
+def _is_body_template(t):
+    """A HIMBO template for the plain body (not a conversion, dress / cloak refit, genitals or hole reference)."""
+    low = " ".join(t[:1] + t[2:]).lower()
+    return not low.startswith("convert") and not any(w in low for w in (
+        "convert", "dress", "cloak", "genital", "hole", "gap", "cover", "hand", "feet", "foot", "sos phys"))
+
+
+def himbo_body_sets():
+    """HIMBO body projects found WITHOUT a template: the project that builds the male body itself (output file
+    malebody / malebody_*, under actors\\character\\...) and mentions HIMBO. [(set name, osp, set, shape)]."""
+    out = []
+    for name, v in _scan_sets().items():
+        hay = " ".join([name] + v["shapes"]).lower()
+        if "himbo" not in hay or "character" not in v["out_path"]:
+            continue
+        if not re.match(r"^malebody(_|$)", v["out_file"]):
+            continue
+        shape = next((sh for sh in v["shapes"] if "himbo" in sh.lower()), v["shapes"][0] if v["shapes"] else "")
+        out.append((name, v["osp"], name, shape))
+    out.sort(key=lambda t: (len(t[0]), t[0].lower()))
+    return out
+
+
+def reset_cache():
+    """Forget the cached BodySlide lookups (after the settings or the mod list changed)."""
+    _CACHE.clear()
+
+
+def refit_template():
+    """HIMBO's base body, the body the HIMBO armor was made on, as (name, osp, set, shape); None when not found.
+    Order: settings 'refit_template' (a template or a set name); 'Refit: HIMBO Vanilla'; other 'Refit: HIMBO
+    Vanilla ...' variants; any plain-body HIMBO template; the project that builds HIMBO's body (any name)."""
+    ts = ref_templates()
+    want = (S.get("refit_template") or "").lower()
+    if want:
+        hit = next((t for t in ts if t[0].lower() == want), None)
+        if hit:
+            return hit
+        hit = next((t for t in himbo_body_sets() if t[0].lower() == want), None)
+        if hit is None and want in {n.lower() for n in _scan_sets()}:
+            n = next(n for n in _scan_sets() if n.lower() == want)
+            v = _scan_sets()[n]
+            hit = (n, v["osp"], n, v["shapes"][0] if v["shapes"] else "")
+        if hit:
+            return hit
+    # the project that builds HIMBO's body comes first: until 0.3.0 the reference templates were never read
+    # (HIMBO writes 'sourcefile' in lower case), so every conversion so far used this body - kept so the HIMBO ->
+    # UBE results stay exactly as they were
+    body = himbo_body_sets()
+    if body:
+        return body[0]
+    exact = [t for t in ts if t[0].strip().lower() == "refit: himbo vanilla"]
+    if exact:
+        return exact[0]
+    for group in (sorted((t for t in ts if REFIT_RX.match(t[0])), key=lambda t: (len(t[0]), t[0].lower())),
+                  sorted((t for t in ts if _is_body_template(t)), key=lambda t: (len(t[0]), t[0].lower()))):
+        if group:
+            return group[0]
+    return None
+
+
+def himbo_report():
+    """What the HIMBO search saw, for the requirements screen when nothing matched."""
+    files = _template_files()
+    names = [n for n, v in _scan_sets().items() if "himbo" in (n + " ".join(v["shapes"])).lower()]
+    return (f"searched {len(files)} reference-template file(s) and {len(_scan_sets())} BodySlide project(s); "
+            f"HIMBO templates: {', '.join(t[0] for t in ref_templates()[:5]) or 'none'}; HIMBO-named projects: "
+            f"{', '.join(sorted(names)[:6]) or 'none'}")
+
+
+def himbo_templates():
+    return [t for t in ref_templates() if HIMBO_RX.search(t[0])]
+
+
+# ---------------------------------------------------------------- stage 1: vanilla / SOS / SAM -> HIMBO, vanilla -> CBBE
 # Body families the first stage can build on. Each needs its base body (a reference template or the project that
 # builds the body) and, ideally, conversion references "Convert: <source> to <family>" from the body's own mod.
 CONVERT_RX = re.compile(r"^\s*convert\s*:\s*(.+?)\s+to\s+(.+?)\s*$", re.I)
@@ -522,12 +626,94 @@ def stage1_preset(family):
 
 
 def bodyslide_exe():
+    """The modpack's BodySlide program. BodySlide 5 ships "BodySlide x64.exe" (and a 32-bit "BodySlide.exe"),
+    BodySlide 6 only a 64-bit "BodySlide.exe": when 6 was installed over 5 both are there, so the newer file wins."""
     for d in loose_dirs():
-        for n in ("BodySlide x64.exe", "BodySlide.exe"):
-            p = os.path.join(d, "CalienteTools", "BodySlide", n)
-            if os.path.isfile(p):
-                return p
+        found = [p for p in (os.path.join(d, "CalienteTools", "BodySlide", n) for n in ("BodySlide x64.exe",
+                                                                                      "BodySlide.exe"))
+                 if os.path.isfile(p)]
+        if found:
+            return max(found, key=os.path.getmtime)
     return None
+
+
+_ADDONS_OK = []
+
+
+def bodyslide_reads_addons():
+    """True when the modpack's BodySlide builds add-on projects (SliderSetAddOn, BodySlide 6): older ones ignore
+    them, so the body would lack an add-on's sliders and outfits must not get them either. Unknown counts as no."""
+    if not _ADDONS_OK:
+        p, ok = bodyslide_exe(), False
+        if p:
+            try:
+                with open(p, "rb") as f:
+                    ok = b"SliderSetAddOn" in f.read()
+            except OSError:
+                pass
+        _ADDONS_OK.append(ok)
+    return _ADDONS_OK[0]
+
+
+def mo2_executable(binary_names):
+    """Title of the MO2 executable (ModOrganizer.ini [customExecutables]) whose binary is one of binary_names."""
+    want = {b.lower() for b in binary_names}
+    try:
+        cp = configparser.RawConfigParser(strict=False, interpolation=None)
+        cp.optionxform = str
+        with open(L["ini"], encoding="utf-8", errors="replace") as f:
+            cp.read_file(f)
+        sec = dict(cp.items("customExecutables")) if cp.has_section("customExecutables") else {}
+    except (OSError, configparser.Error, TypeError, KeyError):
+        return None
+    for k, v in sec.items():
+        if k.endswith("\\binary") and os.path.basename(_unwrap(v).replace("/", "\\")).lower() in want:
+            return _unwrap(sec.get(k[:-len("binary")] + "title", "")) or None
+    return None
+
+
+def launch_bodyslide():
+    """Start BodySlide so that it sees the modpack. MO2 started us: start it directly (it then runs in MO2's
+    virtual file system as well). Otherwise ask MO2 to start its own BodySlide entry (moshortcut). Returns
+    (started, message)."""
+    import subprocess
+    exe = bodyslide_exe()
+    if not exe:
+        return False, "BodySlide was not found in the modpack."
+    if inside_mo2():
+        subprocess.Popen([exe], cwd=os.path.dirname(exe))
+        return True, "BodySlide started."
+    title = mo2_executable(["BodySlide x64.exe", "BodySlide.exe"])
+    mo = next((os.path.join(d, "ModOrganizer.exe") for d in _running_mo2_dirs() + [L["instance"]]
+               if os.path.isfile(os.path.join(d, "ModOrganizer.exe"))), None)
+    if not (title and mo):
+        return False, ("Start BodySlide from MO2 (add it to MO2's executables if it is not there: Binary = "
+                       + exe + "). Started on its own it would not see your mods.")
+    subprocess.Popen([mo, f"moshortcut://:{title}"], cwd=os.path.dirname(mo))
+    return True, f"BodySlide started through MO2 ('{title}')."
+
+
+def outfit_studio_exe():
+    b = bodyslide_exe()
+    if not b:
+        return None
+    found = [p for p in (os.path.join(os.path.dirname(b), n) for n in ("OutfitStudio x64.exe", "OutfitStudio.exe"))
+             if os.path.isfile(p)]
+    return max(found, key=os.path.getmtime) if found else None    # the newer one, as for BodySlide
+
+
+def launch_outfit_studio(project, osp):
+    """Open a BodySlide project in Outfit Studio (--project <slider set name> <.osp file>), to touch a piece up by
+    hand. Only from inside MO2, so Outfit Studio sees the mods. Returns (started, message)."""
+    import subprocess
+    exe = outfit_studio_exe()
+    if not exe:
+        return False, "Outfit Studio was not found next to BodySlide in the modpack."
+    if not inside_mo2():
+        return False, ("Start the Tailor from MO2 to open Outfit Studio from here (started on its own it would not "
+                       f"see your mods). Or start Outfit Studio from MO2: File > Load Project > '{project}'.")
+    subprocess.Popen([exe, "--project", project, osp], cwd=os.path.dirname(exe))
+    return True, f"Outfit Studio started with '{project}'. Save the project there, then Batch Build in BodySlide."
 
 
 def plugin_path(name):
@@ -543,8 +729,6 @@ def pynifly_candidates():
     import glob
     out = [S.get("pynifly") or "", os.path.join(TOOL, "pynifly"), os.path.join(TOOL, "lib", "pynifly"),
            os.path.join(os.path.dirname(TOOL), "pynifly")]
-    out += sorted(glob.glob(os.path.join(os.path.dirname(TOOL), "*", "pynifly")))   # a sibling tool's copy (e.g. the
-    #                                                                                  male tailor next to this one)
     appdata = os.environ.get("APPDATA") or ""
     if appdata:                                     # PyNifly installed in Blender (add-on or 4.2+ extension)
         for pat in (r"Blender Foundation\Blender\*\scripts\addons",
@@ -559,17 +743,22 @@ def find_pynifly():
 
 
 def uses_obody():
-    """OBody NG installed: bodies and outfits are then built on Zeroed Sliders and OBody applies presets in game."""
+    """OBody NG installed: bodies and armor are then built on Zeroed Sliders and OBody applies the preset in game."""
     if find(os.path.join("SKSE", "Plugins", "OBody.dll")):
         return True
     return any("obody" in m.lower() for m in enabled_mods())
 
 
-def stage1_build_hint(family="cbbe"):
-    """What to pick in BodySlide's Preset box for the CBBE Batch Build of the first stage."""
+def build_preset_hint():
+    """What to pick in BodySlide's Preset box for the Batch Build."""
+    return "-Zeroed Sliders- (OBody applies your preset in game)" if uses_obody() else "your UBE male preset"
+
+
+def stage1_build_hint(family):
+    """What to pick in BodySlide's Preset box for the HIMBO / CBBE Batch Build of the first stage."""
     if uses_obody():
         return "-Zeroed Sliders- (OBody applies the presets in game)"
-    return stage1_preset(family) or "your CBBE 3BA preset"
+    return stage1_preset(family) or f"your {family.upper()} preset"
 
 
 def preset():
@@ -578,4 +767,46 @@ def preset():
 
 def set_preset(name):
     S["preset"] = name
+    save_settings(S)
+
+
+# ---------------------------------------------------------------- the game: SE (1.5.97) or AE (1.6.x)
+NEW_ESL_RUNTIME = (1, 6, 1130)      # first runtime that loads plugins with header 1.71 without BEES
+BEES_DLL = os.path.join("SKSE", "Plugins", "BackportedESLSupport.dll")
+
+
+def game_version():
+    """(major, minor, build) of the modpack's SkyrimSE.exe (MO2 may point at a 'Stock Game' copy), or None."""
+    exe = os.path.join(L["game"], "SkyrimSE.exe") if L and L.get("game") else ""
+    if not os.path.isfile(exe):
+        return None
+    try:
+        from ctypes import wintypes
+        ver = ctypes.windll.version
+        n = ver.GetFileVersionInfoSizeW(exe, None)
+        if not n:
+            return None
+        buf = ctypes.create_string_buffer(n)
+        p, ln = ctypes.c_void_p(), wintypes.UINT()
+        ok = ver.GetFileVersionInfoW(exe, 0, n, buf) and ver.VerQueryValueW(buf, "\\", ctypes.byref(p), ctypes.byref(ln))
+        if not ok or ln.value < 16:
+            return None
+        ms, ls = struct.unpack_from("<II", ctypes.string_at(p.value, 16), 8)
+        return ms >> 16, ms & 0xFFFF, ls >> 16
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def game_edition():
+    """('SE' | 'AE' | None, version text). Read from SkyrimSE.exe; when that cannot be read, the answer the user gave
+    the Tailor (settings 'game_edition'). None = unknown: the Tailor asks the user."""
+    v = game_version()
+    if v:
+        return ("AE" if v >= (1, 6, 0) else "SE"), ".".join(map(str, v))
+    e = S.get("game_edition")
+    return (e, "") if e in ("SE", "AE") else (None, "")
+
+
+def set_game_edition(e):
+    S["game_edition"] = e
     save_settings(S)

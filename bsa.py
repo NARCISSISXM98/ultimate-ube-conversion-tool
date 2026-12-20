@@ -1,4 +1,4 @@
-# UBE Tailor - Copyright (C) 2026 Desertravel. Licensed under the GNU GPL v3 or later (see LICENSE).
+# UBE Male Tailor - a HIMBO -> UBE fork of UBE Tailor (Copyright (C) 2026 Desertravel). GNU GPL v3 or later.
 """Read files out of Skyrim Special Edition BSA archives without outside tools.
 
 Version 105 (SSE, LZ4 frame compression) and 104 (Oldrim/LE layout, zlib) are supported.
